@@ -263,6 +263,8 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     s.resident_budget = tiers_.resident_budget;
     if (cards() == 1) {
         s.pool_workers = tiers_.pool_workers;
+        // Long gaps between routed batches leave the workers polling during GPU work.
+        s.monitor_idle = true;
     } else {   // one CPU worker budget for the split: the machine's full count in ONE pool both tiers join
         const kernels::cpu::PoolAffinity aff =
             tiers_.pool_affinity_given ? tiers_.pool_affinity : kernels::cpu::PoolAffinity::All;

@@ -89,6 +89,7 @@ struct ExpertTierSpec {
     int expert_cache = 0;
     uint64_t resident_budget = 0;
     int pool_workers = 0;
+    bool monitor_idle = false;   // a bounded hardware wait between CPU batches on supported hybrid hosts
     kernels::cpu::PoolAffinity pool_affinity = kernels::cpu::PoolAffinity::All;
     bool pool_affinity_given = false;
     // When set, the tier joins this CPU expert pool instead of starting its own: with a layer split the two cards'

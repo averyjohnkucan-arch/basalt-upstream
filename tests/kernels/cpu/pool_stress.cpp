@@ -10,7 +10,7 @@
 // never be running once a batch or idle_stop has returned.  The active worker count changes at random between batches.  A watchdog thread turns a hang into a failure instead of a
 // frozen test.
 //
-//   pool_stress [seconds] [workers]   (default 20 s, one worker per physical core but the host's)
+//   pool_stress [seconds] [workers] [monitor_idle]   (default 20 s, one worker per physical core but the host's)
 //
 // More workers than cores makes the OS deschedule workers in the middle of a batch, the case the claim protocol must
 // survive without any wait for the workers to park.
@@ -88,7 +88,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    cpu::ExpertPool pool((std::max)(1, workers));
+    cpu::ExpertPool pool((std::max)(1, workers), cpu::PoolAffinity::All, argc > 3 && std::atoi(argv[3]) != 0);
     std::printf("pool_stress: %d workers + host, %.0f s, %s\n", pool.workers(), seconds,
                 "run_split_multi_native");
     pool.run_split_multi_native(fmt, mjobs.data(), NJ);

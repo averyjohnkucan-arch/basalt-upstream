@@ -91,10 +91,10 @@ public:
     ///
     /// The host thread joins the drain: `run()` claims jobs itself instead of spinning on `done_`, so the pool uses
     /// every core.
-    explicit ExpertPool(int n_workers, PoolAffinity affinity = PoolAffinity::All);
+    explicit ExpertPool(int n_workers, PoolAffinity affinity = PoolAffinity::All, bool monitor_idle = false);
     /// `n.workers` threads; with `n.low` between 1 and the threads, the first decode windows' CPU shares measure `n.low`
     /// active workers against all of them and keep the faster count (the tuning, below).
-    ExpertPool(PoolCount n, PoolAffinity affinity);
+    ExpertPool(PoolCount n, PoolAffinity affinity, bool monitor_idle = false);
     /// The watchdog's view of the pool: the batch, the counters, every thread's state.
     void diag(std::FILE* f) const;
     ~ExpertPool();
@@ -352,6 +352,7 @@ private:
     std::vector<std::unique_ptr<Exl3PoolBuf>> exl3_buf_;   ///< lazy once-per-expert prepped Exl3Act cache (empty for non-EXL3/STQ)
     PoolAffinity affinity_ = PoolAffinity::All;
     CpuTopology topo_;
+    [[maybe_unused]] const bool monitor_idle_;
 };
 
 }  // namespace basalt::kernels::cpu

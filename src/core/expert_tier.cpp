@@ -546,7 +546,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         pool_ = s_.shared_pool;   // the second card's tier joins the first's pool: the workers run once for both cards
     else
         pool_ = std::make_shared<kernels::cpu::ExpertPool>(
-            kernels::cpu::start_pool_workers(s_.pool_workers, s_.pool_affinity_given, affinity), affinity);
+            kernels::cpu::start_pool_workers(s_.pool_workers, s_.pool_affinity_given, affinity), affinity, s_.monitor_idle);
 
     if (!load_ram(reads, err)) return false;
     // Host VMM spans physically commit RAM during load_ram(), so the OS already deducts them from subsequent

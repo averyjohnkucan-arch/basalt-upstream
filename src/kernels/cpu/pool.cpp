@@ -8,6 +8,8 @@
 #include "basalt/kernels/cpu/pool_balance.hpp"
 #include "basalt/kernels/cpu/swiglu.hpp"
 
+#include "basalt/platform/epoch_wait.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <chrono>
@@ -128,8 +130,8 @@ void ExpertPool::diag(std::FILE* f) const {
     std::fprintf(f, " for %lld ms\n", (long long) (now_ms() - hstate_ms_.load()));
 }
 
-ExpertPool::ExpertPool(int n_workers, PoolAffinity affinity)
-    : affinity_(affinity), topo_(detect_cpu_topology(true, affinity)) {
+ExpertPool::ExpertPool(int n_workers, PoolAffinity affinity, bool monitor_idle)
+    : affinity_(affinity), topo_(detect_cpu_topology(true, affinity)), monitor_idle_(monitor_idle) {
     n_ = n_workers;
     if (n_ < 1) n_ = 1;
     active_.store(n_);
@@ -155,7 +157,8 @@ ExpertPool::ExpertPool(int n_workers, PoolAffinity affinity)
     }
 }
 
-ExpertPool::ExpertPool(PoolCount n, PoolAffinity affinity) : ExpertPool(n.workers, affinity) {
+ExpertPool::ExpertPool(PoolCount n, PoolAffinity affinity, bool monitor_idle)
+    : ExpertPool(n.workers, affinity, monitor_idle) {
     if (n.low >= 1 && n.low < n_) {
         tune_low_ = n.low;
         basalt::log::info("basalt", "expert pool: comparing %d and %d workers over %d warm-up and %d measured "
@@ -193,6 +196,7 @@ void ExpertPool::publish() {
 }
 
 void ExpertPool::worker(int id) {
+    const bool monitor = monitor_idle_ && topo_.is_hybrid && platform::use_epoch_wait();
     uint32_t seen = 0;
     // ARRIVE at the park before the first wait, so `parked_ == n_` is true from construction: a
     // `set_active_workers` before the first batch waits for `parked_ == n_` and would otherwise never return.
@@ -208,14 +212,18 @@ void ExpertPool::worker(int id) {
         // host writes to publish work).  See the note on the atomics in pool.hpp.
         //
         // Once every `kYieldEvery` the worker yields its core, and after `kSpinBeforeSleep` with no work it sleeps.
-        // The clock is read once every 64 checks.
+        // Read the clock every 64 pauses or after each bounded hardware wait.
         const auto parked_at = std::chrono::steady_clock::now();
         auto yield_at = parked_at + kYieldEvery;
         uint32_t spins = 0;
         while (epoch_.load(std::memory_order_acquire) == seen) {
             if (stop_.load(std::memory_order_relaxed)) return;
-            basalt::platform::cpu_relax();
-            if ((++spins & 63u) != 0) continue;
+            if (monitor) {
+                platform::wait_for_epoch(epoch_, seen);
+            } else {
+                basalt::platform::cpu_relax();
+                if ((++spins & 63u) != 0) continue;
+            }
             const auto now = std::chrono::steady_clock::now();
             if (now - parked_at < spin_before_sleep_) {
                 if (now >= yield_at) {
