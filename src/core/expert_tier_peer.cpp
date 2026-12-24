@@ -189,6 +189,7 @@ int32_t ExpertTier::oldest_peer_slot(int layer, uint64_t& best_stamp, uint16_t& 
     int32_t slot = -1;
     best_stamp = ~0ull;
     best_looks = std::numeric_limits<uint16_t>::max();
+    if (layer >= peer_layer_end()) return -1;   // a layer no second card takes (ExpertTierSpec::peer_layers) has no slot there
     const int64_t lo = (int64_t) layer * homes_.peer;
     for (int64_t s = lo; s < lo + homes_.peer; ++s) {
         const int32_t po = peer_owner_[(size_t) s];
