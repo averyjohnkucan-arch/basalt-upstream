@@ -204,15 +204,28 @@ int main(int argc, char** argv) {
         ResidentTabs held;
         held.add(d_tab[0]);
 
-        // 1. Uniform weights (1/6 < 0.25) all on disk: rank-0 (index 0) must stay, ranks 1..5 drop
+        // 1a. Close/uniform weights all on disk: entries >= 0.5 * wmax stay exact (0 dropped)
         std::vector<int32_t> ids = {10, 11, 12, 13, 14, 15};
-        std::vector<float> w(kTop, 1.0f / 6.0f);
+        std::vector<int32_t> gi(kTop);
+        unsigned long long c[3] = {};
+        for (const std::vector<float>& close_w : {
+                 std::vector<float>(kTop, 1.0f / 6.0f),
+                 std::vector<float>{0.20f, 0.18f, 0.17f, 0.16f, 0.15f, 0.14f}}) {
+            cudaMemcpy(d_ids, ids.data(), kTop * 4, cudaMemcpyHostToDevice);
+            cudaMemcpy(d_w, close_w.data(), kTop * 4, cudaMemcpyHostToDevice);
+            cudaMemset(d_cnt, 0, 3 * 8);
+            route_tail_share(d_ids, d_w, held, kTop, kTop, 0.0f, 0.25f, kE, d_cnt, nullptr);
+            cudaMemcpy(gi.data(), d_ids, kTop * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(c, d_cnt, sizeof c, cudaMemcpyDeviceToHost);
+            s_bad += gi != ids || c[2] != 0;
+        }
+
+        // 1b. Peaked weights all on disk: rank-0 (0.50) stays, tail entries (0.10 < 0.25 * 1.0 and < 0.5 * 0.50) drop
+        std::vector<float> w = {0.50f, 0.10f, 0.10f, 0.10f, 0.10f, 0.10f};
         cudaMemcpy(d_ids, ids.data(), kTop * 4, cudaMemcpyHostToDevice);
         cudaMemcpy(d_w, w.data(), kTop * 4, cudaMemcpyHostToDevice);
         cudaMemset(d_cnt, 0, 3 * 8);
         route_tail_share(d_ids, d_w, held, kTop, kTop, 0.0f, 0.25f, kE, d_cnt, nullptr);
-        std::vector<int32_t> gi(kTop);
-        unsigned long long c[3] = {};
         cudaMemcpy(gi.data(), d_ids, kTop * 4, cudaMemcpyDeviceToHost);
         cudaMemcpy(c, d_cnt, sizeof c, cudaMemcpyDeviceToHost);
         s_bad += gi[0] != 10 || c[2] != 5;

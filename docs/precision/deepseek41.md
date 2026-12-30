@@ -244,7 +244,7 @@ Ranking spilling RAM tier victims by decayed lookup count (`look_score`, active 
 ## Lossy routing flags
 
 What the flags do: [quality](quality.md#lossy-routing-flags). Here k is 6, so `--route-tail-skip` takes R 1 to 5 (bare 5),
-`--route-tail-share` drops uncached experts below share `S` in RAM or `F` on disk (bare `0.1,0.2`; `0,0.2` for disk only), and
+`--route-tail-share` drops uncached experts below share `S` in RAM or `F` on disk and half the token's top weight (bare `0.1,0.2`; `0,0.2` for disk only), and
 `--route-prior` adds LAMBDA to `sqrt(softplus(logit)) + bias`, which runs about 0.5 to 3 (bare 0.1).
 
 Two cards (400 W + 180 W), the default placement (RAM tier 308 of 384 experts per layer). Speed: `basalt-bench -t conv,struct,prose

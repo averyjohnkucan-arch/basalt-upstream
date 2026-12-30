@@ -6,7 +6,7 @@
 //                                entries get weight 0 and the others keep theirs.  R in 1..k-1; the flag alone = k-1.
 //   --route-tail-share [S[,F]]   in a decode window an expert no GPU holds is neither copied nor computed when every entry of
 //                                the window that names it carries less than S (in RAM) or F (on disk) of its token's router
-//                                weight sum, always preserving rank 0; its entries get weight 0 and the others keep theirs.
+//                                weight sum and less than half its top weight, always preserving rank 0; its entries get weight 0 and the others keep theirs.
 //                                S in (0, 1) or S,F in [0, 1) with one > 0; the flag alone = 0.1,0.2. Mutually exclusive with
 //                                --route-tail-skip.
 //   --route-prior [LAMBDA]       a decode window picks its k experts as if every expert a GPU holds had LAMBDA added to the

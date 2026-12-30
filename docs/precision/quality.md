@@ -23,20 +23,21 @@ refuses it.
   weights stay as the router gave them (no renormalisation). R is 1 to k-1, lower drops more; the flag alone is k-1.
 - `--route-tail-share [S[,F]]`: weight-share alternative to `--route-tail-skip` (mutually exclusive with it). In a decode window,
   an expert no GPU holds is neither copied nor computed when every entry of the window that names it carries less than `S` (in RAM)
-  or `F` (on disk, when the model has a disk expert tier) of its token's router weight sum, while always keeping each token's
-  heaviest expert (rank 0). Its entries get weight 0; the other weights stay as the router gave them (no renormalisation).
-  `S` is in `(0, 1)`, or `S,F` in `[0, 1)` with at least one positive (`0,0.2` skips only low-weight experts on disk); the flag alone
-  is `0.1,0.2`.
+  or `F` (on disk, when the model has a disk expert tier) of its token's router weight sum and less than half of its token's top
+  weight (keeping rank 0 and flat/close router distributions exact). Its entries get weight 0; the other weights stay as the router
+  gave them (no renormalisation). `S` is in `(0, 1)`, or `S,F` in `[0, 1)` with at least one positive (`0,0.2` skips only low-weight
+  experts on disk); the flag alone is `0.1,0.2`. The optional `tools/calibrate_route_share.py --target-kld` helper binary-searches a
+  conservative threshold against the unmodified model on your placement.
 - `--route-prior [LAMBDA]`: a decode window picks its top k as if every expert a GPU holds had LAMBDA added to the score the
   router ranks by: the log probability for a softmax router (Flash-Next), the biased score `s + bias` for a sqrt-softplus or
   sigmoid one (DeepSeek, Hy4, ERNIE-5.5). The weights stay the router's own scores of the picked experts, normalised over the picks as the
   model normalises them. LAMBDA is in (0, 16]; the flag alone is each model's own default (0.5 on Flash-Next, 0.1 on
   DeepSeek, 0.01 on Hy4, 0.05 on ERNIE-5.5), since the scores' scales differ.
 
-"Held" means a main-card slot or a second card's. Both flags are off for prompts and for the drafters' own routing, and off when
+"Held" means a main-card slot or a second card's. These flags are off for prompts and for the drafters' own routing, and off when
 every expert is held by a GPU (nothing to skip). DeepSeek and Hy4 read which experts are held at the start of each decode window,
 so a copy that lands during a window counts from the next one. Routing then follows placement, and placement follows history, so
-the same prompt can give different text on different runs. Their final `TIER` lines count what `--route-tail-skip` dropped.
+the same prompt can give different text on different runs. Their final `TIER` lines count what `--route-tail-skip` or `--route-tail-share` dropped.
 Each model's page has the measured cost and speed: [Flash-Next](qwen38-flash-next.md#lossy-routing-flags),
 [DeepSeek](deepseek41.md#lossy-routing-flags), [Hy4-flash](hy4-flash.md#lossy-routing-flags).
 

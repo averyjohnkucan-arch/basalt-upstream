@@ -1,5 +1,5 @@
 // include/basalt/kernels/route_lossy.hpp - the opt-in routing changes that trade accuracy for fewer missed experts
-// (--route-tail-skip, --route-prior; basalt/model/route_flags.hpp): which experts the GPUs hold, and the tail skip's rule.
+// (--route-tail-skip, --route-tail-share, --route-prior; basalt/model/route_flags.hpp): which experts the GPUs hold, and the tail skip's rule.
 //
 // Both change the output, so a model applies them to its decode windows only.
 #pragma once
@@ -53,21 +53,23 @@ ROUTE_LOSSY_HD inline bool route_tail_drop(const int32_t* ids, const uint8_t* ta
     return drop;
 }
 
-/// Whether entry i's weight is below `share` of its token's k-entry weight sum while preserving the token's heaviest
-/// entry (rank 0). Non-finite or negative weights, or a non-positive/non-finite sum, are never marked as tail.
+/// Whether entry i's weight is below `share` of its token's k-entry weight sum while biasing toward ground truth when
+/// router weights are close (entries at or above half of the token's top weight, including rank 0, are kept).
+/// Non-finite or negative weights, or a non-positive/non-finite sum, are never marked as tail.
 ROUTE_LOSSY_HD inline bool route_weight_below_share(const float* w, int i, int k, float share) {
     if (!(share > 0.0f)) return false;
     const float wi = w[i];
     const int base = i - i % k;
-    float sum = 0.0f;
+    float sum = 0.0f, wmax = 0.0f;
     bool ok = (wi - wi == 0.0f) && wi >= 0.0f;
     for (int j = 0; j < k; ++j) {
         const float wj = w[base + j];
         ok = ok && (wj - wj == 0.0f) && wj >= 0.0f;
         sum += wj;
+        if (wj > wmax) wmax = wj;
     }
     if (!ok || !(sum > 0.0f) || !(sum - sum == 0.0f)) return false;
-    return route_weight_rank(w, i, k) > 0 && wi < share * sum;
+    return route_weight_rank(w, i, k) > 0 && wi < 0.5f * wmax && wi < share * sum;
 }
 
 /// --route-tail-skip: an entry whose expert no GPU holds and that every entry naming that expert ranks `rank` or lower by
@@ -79,7 +81,8 @@ void route_tail_skip(int32_t* ids, float* weights, const ResidentTabs& held, int
 
 /// --route-tail-share: an entry whose expert no GPU holds and whose every window entry carries less than `ram_share`
 /// (in RAM) or `file_share` (on disk, marked ResidentTabs::kInFile in held.t[0]) of its token's router weight sum
-/// (never dropping a token's rank-0 expert) gets id -1 and weight 0; the other weights are kept. n_entries <= 128.
+/// and less than half of its token's top weight (never dropping a token's rank-0 expert) gets id -1 and weight 0;
+/// the other weights are kept. n_entries <= 128.
 /// counts (device, optional): [0] entries, [1] entries no GPU holds, [2] entries dropped (added to).
 void route_tail_share(int32_t* ids, float* weights, const ResidentTabs& held, int n_entries, int k, float ram_share,
                       float file_share, int n_expert, unsigned long long* counts, void* stream);
