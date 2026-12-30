@@ -144,7 +144,7 @@ public:
         }
         dfly_finish_flags(o);
         int top_k = 0;
-        if (o.route.tail_skip != 0 || o.route.prior != 0.0f) {   // the routed experts per token, from the pack
+        if (o.route.any()) {   // the routed experts per token, from the pack
             core::ModelFile file;
             std::string err;
             const core::Json* geo = !o.model.empty() && file.open(o.model, err) && file.load_meta(err) ? file.meta().get("geometry") : nullptr;

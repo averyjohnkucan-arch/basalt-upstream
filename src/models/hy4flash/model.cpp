@@ -191,6 +191,8 @@ core::ExpertTierSpec Hy4Model::tier_spec(int card) const {
     s.diag_tier_vram = flags_.diag_tier_vram;
     s.diag_tier_frozen = flags_.diag_tier_frozen;
     s.route_tail_skip = flags_.route.tail_skip;
+    s.route_tail_share = flags_.route.tail_share;
+    s.route_file_share = flags_.route.file_share;
     s.route_prior = flags_.route.prior;
     s.vram_reserve_mib = vram_reserve().mib;
     s.kv_floor_bytes = kv_pool_[(size_t) card].reservoir.floor_bytes();   // held before the tier opens (plan)

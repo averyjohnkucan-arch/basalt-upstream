@@ -98,7 +98,7 @@ public:
             o.spec = 0;
         }
         int top_k = 0;
-        if (o.route.tail_skip != 0 || o.route.prior != 0.0f) {
+        if (o.route.any()) {
             const core::Json* kv = opened && file.load_meta(err) ? file.meta().get("gguf_kv") : nullptr;
             const core::Json* used = kv ? kv->get("ernie55.expert_used_count") : nullptr;
             top_k = used ? (int) used->num() : 0;

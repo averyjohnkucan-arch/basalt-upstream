@@ -501,7 +501,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         mb.logits = v_.logits_ + t * NE; mb.ids = v_.ids_ + t * K; mb.weights = v_.w_ + t * K;
         if (!moe_route(wt, g, l, K, mb, v_.mixed_ + t * N, cs, err, nullptr)) return false;
     }
-    if (dm && (v_.route_prior_ > 0.0f || v_.route_tail_skip_ > 0) && n * (int) K <= kDmCap) {   // opt-in routing changes
+    if (dm && (v_.route_prior_ > 0.0f || v_.route_tail_skip_ > 0 || v_.route_tail_share_ > 0.0f) && n * (int) K <= kDmCap) {   // opt-in routing changes
         ResidentTabs held;
         held.add(v_.dm_->res0 + l * g.n_expert);
         if (v_.dm_->pdev >= 0) held.add(v_.dm_->res1 + l * g.n_expert);
@@ -514,6 +514,9 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         if (v_.route_tail_skip_ > 0)   // then drop the tail experts no GPU holds
             route_tail_skip(v_.ids_, v_.w_, held, n * (int) K, (int) K, v_.route_tail_skip_, (int) g.n_expert,
                             v_.dm_->route_counts, cs);
+        else if (v_.route_tail_share_ > 0.0f)
+            route_tail_share(v_.ids_, v_.w_, held, n * (int) K, (int) K, v_.route_tail_share_, v_.route_tail_share_,
+                             (int) g.n_expert, v_.dm_->route_counts, cs);
     }
     if (v_.hits_.routing) {
         // The resident graph never rings the host pool. Save both arrays before the next layer reuses them.

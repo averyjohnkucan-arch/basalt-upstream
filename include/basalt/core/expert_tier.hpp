@@ -335,8 +335,12 @@ public:
     /// The lossy routing flags (ExpertTierSpec::route_*) this tier applies: 0 when off, or when every expert is held by a
     /// GPU (attach switches them off then, as nothing would be skipped and a bonus for every expert changes a biased choice).
     int route_tail_skip() const { return route_tail_skip_; }
+    float route_tail_share() const { return route_tail_share_; }
+    float route_file_share() const { return route_file_share_; }
+    bool route_tail_share_on() const { return route_tail_share_ > 0.0f || route_file_share_ > 0.0f; }
+    bool route_drop_on() const { return route_tail_skip_ > 0 || route_tail_share_on(); }
     float route_prior() const { return route_prior_; }
-    bool route_lossy() const { return route_tail_skip_ > 0 || route_prior_ > 0.0f; }
+    bool route_lossy() const { return route_drop_on() || route_prior_ > 0.0f; }
     /// A decode window starts: the device table of the experts the GPUs hold now (a main card or second card slot) goes
     /// out on `stream` for the window's routers, the layers that changed since the last window. Copies that land during
     /// the window count from the next one. Only with route_lossy().
@@ -794,6 +798,8 @@ private:
     bool cpu_batch_active_ = false;         ///< true iff this tier's start_cpu* holds pool_'s batch gate
 
     int route_tail_skip_ = 0;
+    float route_tail_share_ = 0.0f;
+    float route_file_share_ = 0.0f;
     float route_prior_ = 0.0f;
     bool sparse_down_ = false;
     bool init_sparse_down(std::string& err, bool permute = true);

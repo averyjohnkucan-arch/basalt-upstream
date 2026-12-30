@@ -94,7 +94,7 @@ void ExpertTier::report(const char* tag) const {
                           reads_.unbuffered() ? "unbuffered" : "through the file cache");
     unsigned long long c[8] = {};
     if (route_counts_ != nullptr && basalt::core::device_copy(c, route_counts_, sizeof c, cudaMemcpyDeviceToHost) == cudaSuccess)
-        for (const std::string& line : route_report(c, route_tail_skip_, route_prior_))
+        for (const std::string& line : route_report(c, route_tail_skip_, route_prior_, route_tail_share_, route_file_share_))
             basalt::log::info(s_.area.c_str(), "TIER %s: %s", tag, line.c_str());
     else
         cudaGetLastError();

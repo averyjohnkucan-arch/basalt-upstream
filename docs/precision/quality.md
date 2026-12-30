@@ -14,13 +14,19 @@ Numerics changes: report these next to the previous build's, with the paired err
 
 ## Lossy routing flags
 
-Two opt-in flags on every mixture-of-experts model trade accuracy for fewer experts that no GPU holds. Each one given is named in
+Three opt-in flags on every mixture-of-experts model trade accuracy for fewer experts that no GPU holds. Each one given is named in
 the start's one lossy warning, `--serve` reports it (`INFO lossy=`), `basalt-bench` marks the run LOSSY and `--community`
 refuses it.
 
 - `--route-tail-skip [R]`: in a decode window, an expert no GPU holds is neither copied nor computed when every entry of the window
   that names it ranks R or lower by router weight (0-based of the model's k routed experts). Its entries get weight 0; the other
   weights stay as the router gave them (no renormalisation). R is 1 to k-1, lower drops more; the flag alone is k-1.
+- `--route-tail-share [S[,F]]`: weight-share alternative to `--route-tail-skip` (mutually exclusive with it). In a decode window,
+  an expert no GPU holds is neither copied nor computed when every entry of the window that names it carries less than `S` (in RAM)
+  or `F` (on disk, when the model has a disk expert tier) of its token's router weight sum, while always keeping each token's
+  heaviest expert (rank 0). Its entries get weight 0; the other weights stay as the router gave them (no renormalisation).
+  `S` is in `(0, 1)`, or `S,F` in `[0, 1)` with at least one positive (`0,0.2` skips only low-weight experts on disk); the flag alone
+  is `0.1,0.2`.
 - `--route-prior [LAMBDA]`: a decode window picks its top k as if every expert a GPU holds had LAMBDA added to the score the
   router ranks by: the log probability for a softmax router (Flash-Next), the biased score `s + bias` for a sqrt-softplus or
   sigmoid one (DeepSeek, Hy4, ERNIE-5.5). The weights stay the router's own scores of the picked experts, normalised over the picks as the

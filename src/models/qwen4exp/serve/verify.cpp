@@ -104,6 +104,7 @@ int Engine::init_verify() {
         split_drive.n = n_stages;
         for (int st = 0; st < n_stages; ++st) {
             stage_ver(st).set_route_tail_skip(o.route.tail_skip);
+            stage_ver(st).set_route_tail_share(o.route.tail_share);
             stage_ver(st).set_route_prior(o.route.prior);
             stage_ver(st).set_stage(st == 0 ? 0 : split_at[(size_t) st - 1], st + 1 < n_stages ? split_at[(size_t) st] : -1,
                                     st == 0 ? nullptr : hand[(size_t) st - 1], st + 1 < n_stages ? hand[(size_t) st] : nullptr);
@@ -152,6 +153,8 @@ int Engine::init_verify() {
             std::memset(hb_host, 0, hb);
             ver_b.set_route_tail_skip(o.route.tail_skip);
             gs.ver_b.set_route_tail_skip(o.route.tail_skip);
+            ver_b.set_route_tail_share(o.route.tail_share);
+            gs.ver_b.set_route_tail_share(o.route.tail_share);
             ver_b.set_route_prior(o.route.prior);
             gs.ver_b.set_route_prior(o.route.prior);
             ver_b.set_stage(0, split_at[0], nullptr, hand_b);
@@ -184,6 +187,7 @@ int Engine::init_verify() {
     const int segment = std::min(o.spec, basalt::kernels::kSegMaxT);
     const int single = o.batch > 1 && !wide_lookup() ? segment : std::min(o.spec, basalt::kernels::kVerifySegMaxT);
     ver.set_route_tail_skip(o.route.tail_skip);
+    ver.set_route_tail_share(o.route.tail_share);
     ver.set_route_prior(o.route.prior);
     if (tp.active) {
         const basalt::core::OnDevice on1(tp.dev);
@@ -195,6 +199,7 @@ int Engine::init_verify() {
         vh1.slot_off = tp.cache.slot_offsets();
         vh1.n_slots = tp.cache.slots();
         tp.ver.set_route_tail_skip(o.route.tail_skip);
+        tp.ver.set_route_tail_share(o.route.tail_share);
         tp.ver.set_route_prior(o.route.prior);
         tp.ver.set_tp_rank1(&tp.dec_sync[1], tp.head_w, tp.head_logits, tp.head_r0, tp.head_r1);
         if (!tp.ver.init(tp.wt, g, tp.ss, vh1, nullptr, basalt::models::qwen4exp::window_rows(o), err, segment, single)) {

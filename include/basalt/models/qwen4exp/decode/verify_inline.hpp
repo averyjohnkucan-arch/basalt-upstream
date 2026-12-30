@@ -34,7 +34,7 @@ inline void Verifier::set_peer(PeerExperts* peer, bool kv_loan_expected) {
 // Without a peer, this path sends nonresident experts to the CPU. Residency-dependent routing is excluded.
 // Solo windows of more rows than the tail holds plan on the host; segmented windows have a device row limit.
 inline bool Verifier::loan_cpu_misses(int segmented_rows) const {
-    return tail_on() && route_prior_ <= 0 && route_tail_skip_ <= 0 &&
+    return tail_on() && route_prior_ <= 0 && route_tail_skip_ <= 0 && route_tail_share_ <= 0.0f &&
            (segmented_rows == 0 ? dm_rows_ >= solo_max_t() : (batch_dm_ && segmented_rows <= dm_rows_));
 }
 

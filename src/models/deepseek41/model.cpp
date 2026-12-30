@@ -262,6 +262,8 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     s.diag_tier_vram = diag_tier_vram_;
     s.diag_tier_frozen = tiers_.diag_tier_frozen;
     s.route_tail_skip = tiers_.route.tail_skip;
+    s.route_tail_share = tiers_.route.tail_share;
+    s.route_file_share = tiers_.route.file_share;
     s.route_prior = tiers_.route.prior;
     s.vram_reserve_mib = tiers_.vram_reserve_mib;
     s.kv_floor_bytes = kv_pool_[(size_t) card].reservoir.floor_bytes();   // held before the tier opens (plan)

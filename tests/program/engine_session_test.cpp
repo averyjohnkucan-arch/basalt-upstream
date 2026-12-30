@@ -337,6 +337,8 @@ int main(int argc, char** argv) {
         check(got == "--community runs the model as it is: --route-tail-skip is a lossy flag", "a lossy flag is named as one", got);
         got = community_refusal({"--route-prior", "--route-tail-skip"}, "{\"lossy\":\"--route-prior,--route-tail-skip\"}");
         check(got == "--community runs the model as it is: --route-prior, --route-tail-skip are lossy flags", "and every one", got);
+        got = community_refusal({"--route-tail-share", "0.1,0.2"}, "{\"lossy\":\"--route-tail-share\"}");
+        check(got == "--community runs the model as it is: --route-tail-share is a lossy flag", "route-tail-share is refused as lossy", got);
         got = community_refusal({"--kv", "fp16"}, "{\"arch\":\"qwen4exp\",\"lossy\":\"\",\"spec\":8}");
         check(got == "--community runs the fixed preset: --kv would make the row incomparable", "another flag is still refused", got);
         got = community_refusal({"--route-tail-skip", "7"}, "");

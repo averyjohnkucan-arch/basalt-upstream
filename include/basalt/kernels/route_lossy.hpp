@@ -14,10 +14,11 @@
 
 namespace basalt::kernels {
 
-/// One layer's residency tables, one per GPU tier ([n_expert]: the expert's slot, or -1). A GPU holds an expert
-/// when any table has a slot for it.
+/// One layer's residency tables, one per GPU tier ([n_expert]: the expert's slot, or -1 in RAM, or kInFile on disk).
+/// A GPU holds an expert when any table has a slot for it.
 struct ResidentTabs {
     static constexpr int kMax = 4;
+    static constexpr int32_t kInFile = -2;
     const int32_t* t[kMax] = {};
     int n = 0;
     void add(const int32_t* tab) { if (tab != nullptr && n < kMax) t[n++] = tab; }
@@ -52,11 +53,35 @@ ROUTE_LOSSY_HD inline bool route_tail_drop(const int32_t* ids, const uint8_t* ta
     return drop;
 }
 
+/// Whether entry i's weight is below `share` of its token's k-entry weight sum while preserving the token's heaviest
+/// entry (rank 0). Non-finite or negative weights, or a non-positive/non-finite sum, are never marked as tail.
+ROUTE_LOSSY_HD inline bool route_weight_below_share(const float* w, int i, int k, float share) {
+    if (!(share > 0.0f)) return false;
+    const float wi = w[i];
+    const int base = i - i % k;
+    float sum = 0.0f;
+    bool ok = (wi - wi == 0.0f) && wi >= 0.0f;
+    for (int j = 0; j < k; ++j) {
+        const float wj = w[base + j];
+        ok = ok && (wj - wj == 0.0f) && wj >= 0.0f;
+        sum += wj;
+    }
+    if (!ok || !(sum > 0.0f) || !(sum - sum == 0.0f)) return false;
+    return route_weight_rank(w, i, k) > 0 && wi < share * sum;
+}
+
 /// --route-tail-skip: an entry whose expert no GPU holds and that every entry naming that expert ranks `rank` or lower by
 /// router weight in its token (0-based, of k) gets id -1 and weight 0; the other weights are kept. n_entries <= 128;
 /// rank outside 1..k-1 leaves the window as it is.
 /// counts (device, optional): [0] entries, [1] entries no GPU holds, [2] entries dropped (added to).
 void route_tail_skip(int32_t* ids, float* weights, const ResidentTabs& held, int n_entries, int k, int rank, int n_expert,
                      unsigned long long* counts, void* stream);
+
+/// --route-tail-share: an entry whose expert no GPU holds and whose every window entry carries less than `ram_share`
+/// (in RAM) or `file_share` (on disk, marked ResidentTabs::kInFile in held.t[0]) of its token's router weight sum
+/// (never dropping a token's rank-0 expert) gets id -1 and weight 0; the other weights are kept. n_entries <= 128.
+/// counts (device, optional): [0] entries, [1] entries no GPU holds, [2] entries dropped (added to).
+void route_tail_share(int32_t* ids, float* weights, const ResidentTabs& held, int n_entries, int k, float ram_share,
+                      float file_share, int n_expert, unsigned long long* counts, void* stream);
 
 }  // namespace basalt::kernels

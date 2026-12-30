@@ -503,6 +503,14 @@ class Precedence(unittest.TestCase):
         _, _, _, cli_words = parse(["--route-tail-skip", "--resident-experts"])
         self.assertEqual(cli_words, ["--route-tail-skip", "--resident-experts"])
 
+    def test_route_tail_share_config_words(self):
+        for value, words in ((0.1, ["--route-tail-share", "0.1"]), ("0.1,0.2", ["--route-tail-share", "0.1,0.2"]),
+                             (True, ["--route-tail-share"]), (False, [])):
+            _, _, file_words, _ = parse([], {"engine": {"route-tail-share": value}})
+            self.assertEqual(file_words, words)
+        _, _, _, cli_words = parse(["--route-tail-share", "--resident-experts"])
+        self.assertEqual(cli_words, ["--route-tail-share", "--resident-experts"])
+
     def test_route_prior_config_words(self):
         _, _, file_words, _ = parse([], {"engine": {"route-prior": 1.5}})
         self.assertEqual(file_words, ["--route-prior", "1.5"])

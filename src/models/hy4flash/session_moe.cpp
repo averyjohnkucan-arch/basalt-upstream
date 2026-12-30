@@ -182,6 +182,10 @@ void Session::moe_router(int l, int R, int32_t* ids, float* weights, bool lossy)
         for (int g0 = 0; g0 < R; g0 += kMaxWindow)
             bk::route_tail_skip(ids + (size_t) g0 * K, weights + (size_t) g0 * K, ra.held, std::min(kMaxWindow, R - g0) * K, K,
                                 lossy_->route_tail_skip(), g_.n_expert, lossy_->route_counts(), stream_);
+    else if (lossy && lossy_->route_tail_share_on())
+        for (int g0 = 0; g0 < R; g0 += kMaxWindow)
+            bk::route_tail_share(ids + (size_t) g0 * K, weights + (size_t) g0 * K, ra.held, std::min(kMaxWindow, R - g0) * K, K,
+                                 lossy_->route_tail_share(), lossy_->route_file_share(), g_.n_expert, lossy_->route_counts(), stream_);
 }
 
 // The router, routed_down and, for a window, its first group to the host; the shared expert behind them, which runs while

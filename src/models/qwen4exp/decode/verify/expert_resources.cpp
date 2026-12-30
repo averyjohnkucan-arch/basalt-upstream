@@ -106,7 +106,8 @@ bool Verifier::dm_init(std::string& err) {
     }
     if (why == nullptr && needs_coverage) {
         if (basalt::models::qwen4exp::shape_index() != basalt::models::qwen4exp::kA3bShape ||
-            split || all_resident_ || peer_ == nullptr || !xpeers_.empty() || route_prior_ > 0.0f || route_tail_skip_ > 0 ||
+            split || all_resident_ || peer_ == nullptr || !xpeers_.empty() || route_prior_ > 0.0f ||
+            route_tail_skip_ > 0 || route_tail_share_ > 0.0f ||
             !peer_coverage(hits_.h_res, peer_->residency(), (size_t) g.n_layers * g.n_expert)) {
             why = "these Q5_K down pairs require full two-card residency with standard routing";
             fine = true;
@@ -124,8 +125,10 @@ bool Verifier::dm_init(std::string& err) {
         else if (all_resident_ && lay.native) basalt::log::info("basalt verify", "the device-planned MoE tail is off: %s (every expert is resident)", why);
         else basalt::log::warn("basalt verify", "the device-planned MoE tail is off: %s", why);
         if (route_tail_skip_ > 0) basalt::log::info("basalt verify", "route-tail-skip is off: it needs the device-planned MoE tail");
+        if (route_tail_share_ > 0.0f) basalt::log::info("basalt verify", "route-tail-share is off: it needs the device-planned MoE tail");
         if (route_prior_ > 0.0f) basalt::log::info("basalt verify", "route-prior is off: it needs the device-planned MoE tail");
         route_tail_skip_ = 0;
+        route_tail_share_ = 0.0f;
         route_prior_ = 0.0f;
         return true;
     }
@@ -171,7 +174,7 @@ bool Verifier::dm_init(std::string& err) {
     if (ok && diagnostics().wait_stats)
         ok = cudaMalloc((void**) &d->wstat, kDmStatWords * 8) == cudaSuccess &&
              cudaMemset(d->wstat, 0, kDmStatWords * 8) == cudaSuccess;
-    if (ok && (route_tail_skip_ > 0 || route_prior_ > 0.0f))
+    if (ok && (route_tail_skip_ > 0 || route_tail_share_ > 0.0f || route_prior_ > 0.0f))
         ok = cudaMalloc((void**) &d->route_counts, 8 * 8) == cudaSuccess && cudaMemset(d->route_counts, 0, 8 * 8) == cudaSuccess;
     if (!ok) { err = "verify: device-planned MoE buffers"; return false; }
     d->rows_words = (size_t) (T * K * N);
@@ -355,7 +358,7 @@ std::vector<std::string> Verifier::route_report() const {
         cudaGetLastError();
         return {};
     }
-    return ::basalt::core::route_report(c, route_tail_skip_, route_prior_);
+    return ::basalt::core::route_report(c, route_tail_skip_, route_prior_, route_tail_share_, route_tail_share_);
 }
 
 }  // namespace basalt::core

@@ -153,7 +153,8 @@ std::optional<int> finish_flags(Options& o) {
         std::snprintf(effect, sizeof effect, "--relaxed-drafting %g accepts draft tokens the model would not pick", (double) o.relaxed_drafting);
         o.lossy.push_back({"--relaxed-drafting", effect});
     }
-    return model::finish_route_flags(o, o.route.tail_skip != 0 ? routed_top_k(o) : kTopK, kRoutePriorBare, "basalt");
+    const bool need_k = o.route.tail_skip != 0 || o.route.tail_share != 0.0f || o.route.file_share != 0.0f;
+    return model::finish_route_flags(o, need_k ? routed_top_k(o) : kTopK, kRoutePriorBare, "basalt");
 }
 
 }  // namespace basalt::models::qwen4exp

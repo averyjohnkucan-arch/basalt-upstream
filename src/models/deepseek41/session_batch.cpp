@@ -341,6 +341,9 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
         if (lossy_ && lossy_->route_tail_skip() > 0)
             kernels::route_tail_skip(ids_, rw_, ra.held, R * g_.n_used, g_.n_used, lossy_->route_tail_skip(), g_.n_expert,
                                      lossy_->route_counts(), st);
+        else if (lossy_ && lossy_->route_tail_share_on())
+            kernels::route_tail_share(ids_, rw_, ra.held, R * g_.n_used, g_.n_used, lossy_->route_tail_share(),
+                                      lossy_->route_file_share(), g_.n_expert, lossy_->route_counts(), st);
         DS_CUDA(cudaStreamWaitEvent(stream_, row_ev_[1], 0));
         ops_->stage_ids(R, ids_, st);
         if (!ops_->shared_expert_window(il, R, normed_, sh_out_, st, err_)) return false;

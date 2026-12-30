@@ -652,6 +652,14 @@ bool ErnieSession::forward_part(const int32_t* tokens, int64_t pos0, int T, bool
                                              tier_ptr->route_tail_skip(), g_.n_expert, tier_ptr->route_counts(),
                                              stream_);
                 }
+            } else if (lossy_route && tier_ptr->route_tail_share_on()) {
+                for (int g0 = 0; g0 < T; g0 += kMaxDecodeWindow) {
+                    const int tw = std::min(kMaxDecodeWindow, T - g0);
+                    kernels::route_tail_share(p_exp_ids + (size_t) g0 * g_.n_used,
+                                              p_exp_w + (size_t) g0 * g_.n_used, held, tw * g_.n_used, g_.n_used,
+                                              tier_ptr->route_tail_share(), tier_ptr->route_file_share(), g_.n_expert,
+                                              tier_ptr->route_counts(), stream_);
+                }
             }
 
             // Routed experts in latent space. A decode layer rings the doorbell with the window's latent rows and

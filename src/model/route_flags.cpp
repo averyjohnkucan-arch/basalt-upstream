@@ -6,8 +6,10 @@
 #include "basalt/model/flags.hpp"
 #include "basalt/program/options.hpp"
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 namespace basalt::model {
 namespace {
@@ -28,6 +30,40 @@ void read_route_flag(Flag flag, FlagArgs& args, RouteFlags& r, int& code) {
                     return;
                 }
                 r.tail_skip = (int) v;
+            }
+        }
+    } else if (flag == Flag::route_tail_share) {   // optional S in (0, 1) or S,F in [0, 1) with S > 0 or F > 0
+        r.tail_share = RouteFlags::kTailShareBare;
+        r.file_share = RouteFlags::kTailShareBare;
+        if (const char* tok = args.peek(); tok != nullptr) {
+            char* e1 = nullptr;
+            const float s = std::strtof(tok, &e1);
+            if (e1 != tok && *e1 == '\0') {
+                args.take();
+                if (!(std::isfinite(s) && s > 0.0f && s < 1.0f)) {
+                    basalt::log::error("basalt", "--route-tail-share: S must be in (0, 1), or S,F in [0, 1) with one > 0");
+                    code = 2;
+                    return;
+                }
+                r.tail_share = s;
+                r.file_share = s;
+            } else if (e1 != tok && *e1 == ',') {
+                args.take();
+                char* e2 = nullptr;
+                const float f = std::strtof(e1 + 1, &e2);
+                if (e2 == e1 + 1 || *e2 != '\0' || !std::isfinite(s) || !std::isfinite(f) ||
+                    s < 0.0f || s >= 1.0f || f < 0.0f || f >= 1.0f || (s <= 0.0f && f <= 0.0f)) {
+                    basalt::log::error("basalt", "--route-tail-share: S must be in (0, 1), or S,F in [0, 1) with one > 0");
+                    code = 2;
+                    return;
+                }
+                r.tail_share = s == 0.0f ? 0.0f : s;
+                r.file_share = f == 0.0f ? 0.0f : f;
+            } else if (tok[0] == ',' || (tok[0] != '-' && std::strchr(tok, ',') != nullptr)) {
+                args.take();
+                basalt::log::error("basalt", "--route-tail-share: S must be in (0, 1), or S,F in [0, 1) with one > 0");
+                code = 2;
+                return;
             }
         }
     } else if (flag == Flag::route_prior) {   // the value is optional: a number in (0, 16] when one follows
@@ -51,6 +87,11 @@ void read_route_flag(Flag flag, FlagArgs& args, RouteFlags& r, int& code) {
 std::optional<int> finish_route_flags(program::CommonOptions& o, int top_k, float prior_bare, const char* area) {
     RouteFlags& r = o.route;
     if (r.prior == RouteFlags::kPriorBare) r.prior = prior_bare;
+    const bool share_on = r.tail_share != 0.0f || r.file_share != 0.0f;
+    if (r.tail_skip != 0 && share_on) {
+        basalt::log::error(area, "--route-tail-skip and --route-tail-share cannot be used together");
+        return 2;
+    }
     if (r.tail_skip != 0) {
         if (top_k < 2) {
             basalt::log::error(area, "--route-tail-skip needs the model's routed experts per token");
@@ -62,6 +103,16 @@ std::optional<int> finish_route_flags(program::CommonOptions& o, int top_k, floa
             return 2;
         }
     }
+    if (share_on) {
+        if (top_k < 2) {
+            basalt::log::error(area, "--route-tail-share needs the model's routed experts per token");
+            return 2;
+        }
+        if (r.tail_share == RouteFlags::kTailShareBare) {
+            r.tail_share = RouteFlags::kTailShareDefaultRam;
+            r.file_share = RouteFlags::kTailShareDefaultFile;
+        }
+    }
     char effect[128];
     if (r.prior > 0.0f) {
         std::snprintf(effect, sizeof effect, "--route-prior %g changes expert routing", (double) r.prior);
@@ -70,6 +121,14 @@ std::optional<int> finish_route_flags(program::CommonOptions& o, int top_k, floa
     if (r.tail_skip > 0) {
         std::snprintf(effect, sizeof effect, "--route-tail-skip %d drops low-ranked missed experts", r.tail_skip);
         o.lossy.push_back({"--route-tail-skip", effect});
+    }
+    if (r.tail_share > 0.0f || r.file_share > 0.0f) {
+        if (r.tail_share == r.file_share)
+            std::snprintf(effect, sizeof effect, "--route-tail-share %g drops low-weight missed experts", (double) r.tail_share);
+        else
+            std::snprintf(effect, sizeof effect, "--route-tail-share %g,%g drops low-weight missed experts",
+                          (double) r.tail_share, (double) r.file_share);
+        o.lossy.push_back({"--route-tail-share", effect});
     }
     return std::nullopt;
 }

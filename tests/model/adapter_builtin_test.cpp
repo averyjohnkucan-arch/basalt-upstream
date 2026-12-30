@@ -210,7 +210,9 @@ int main(int argc, char** argv) {
         const model::FlagRow* row = model::find_flag(argv[i], a.arch());
         model::FlagValue value;
         if (row == nullptr || !model::read_flag(*row, a.arch(), args, value, code)) return false;
-        if (row->id == model::Flag::route_tail_skip || row->id == model::Flag::route_prior) model::read_route_flag(row->id, args, o.route, code);
+        if (row->id == model::Flag::route_tail_skip || row->id == model::Flag::route_tail_share ||
+            row->id == model::Flag::route_prior)
+            model::read_route_flag(row->id, args, o.route, code);
         else if (!a.apply_flag(*row, value, args, o, code)) return false;
         return code == 0;
     };
@@ -282,6 +284,35 @@ int main(int argc, char** argv) {
         check(all.size() == 3 && all[0].flag == "--relaxed-drafting" && all[1].effect == "--route-prior 1.5 changes expert routing" &&
                   all[2].effect == "--route-tail-skip 9 drops low-ranked missed experts",
               "qwen4exp: every lossy flag, bare ones at their defaults, in the warning order");
+
+        // --route-tail-share: bare (0.1,0.2), single S, pair S,F, invalid forms, and mutual exclusion with --route-tail-skip
+        const auto sh_bare = lossy_of(*q, {"--route-tail-share"});
+        check(sh_bare.size() == 1 && sh_bare[0].flag == "--route-tail-share" &&
+                  sh_bare[0].effect == "--route-tail-share 0.1,0.2 drops low-weight missed experts",
+              "qwen4exp: bare --route-tail-share defaults to 0.1,0.2");
+        const auto sh_one = lossy_of(*q, {"--route-tail-share", "0.15"});
+        check(sh_one.size() == 1 && sh_one[0].effect == "--route-tail-share 0.15 drops low-weight missed experts",
+              "qwen4exp: single --route-tail-share S sets both shares to S");
+        const auto sh_pair = lossy_of(*q, {"--route-tail-share", "0,0.2"});
+        check(sh_pair.size() == 1 && sh_pair[0].effect == "--route-tail-share 0,0.2 drops low-weight missed experts",
+              "qwen4exp: --route-tail-share 0,0.2 enables file-only weight-share skipping");
+        for (const char* bad_v : {"0", "1", "1.0", "-0.1", "0,0", "0.1,1.0", "nan", "0.1,", ",0.2", "0.1,0.2,0.3"}) {
+            const auto bo = q->make_options();
+            std::vector<std::string> w = {"basalt", "--route-tail-share", bad_v};
+            std::vector<char*> av = {w[0].data(), w[1].data(), w[2].data()};
+            int idx = 1;
+            check(!take_flag(*q, av, idx, *bo), (std::string("--route-tail-share rejects invalid value ") + bad_v).c_str());
+        }
+        {
+            const auto mo = q->make_options();
+            std::vector<std::string> w = {"basalt", "--route-tail-skip", "7", "--route-tail-share", "0.1"};
+            std::vector<char*> av;
+            for (auto& s : w) av.push_back(s.data());
+            bool ok = true;
+            for (int idx = 1; idx < (int) av.size(); ++idx) ok &= take_flag(*q, av, idx, *mo);
+            check(ok && q->finish_flags(*mo).value_or(0) == 2,
+                  "--route-tail-skip and --route-tail-share cannot be used together");
+        }
     }
     // the routing flags of every mixture-of-experts model: the bare prior is the model's own; the tail skip needs the pack's
     // experts per token, so without a pack it is refused
