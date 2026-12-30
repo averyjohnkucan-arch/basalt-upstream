@@ -5,8 +5,8 @@
 // arithmetic next to the model, its test beside it).
 //
 // One piece of the window's scratch grows with the *context* rather than the chunk: the DSA indexer scores every pool
-// the sequence has filled, so its score row is context/kpool wide. That is the term a dense model does not have, and
-// the one that ends a long prompt's chunk on a long context.
+// the sequence has filled, so its score row is context/kpool wide. Scoring runs kIdxRows tokens at a time so that
+// scratch caps at kIdxRows score rows regardless of chunk length, priced by idx_score_units beside window_units.
 //
 // The byte count is an upper bound, and the forward test checks it against what GlmForward::grow actually allocates,
 // so the two cannot drift apart silently: a scratch that outgrew its plan shows up as a failing test rather than as an
@@ -22,25 +22,27 @@ namespace basalt::models::glm5next::prefillp {
 constexpr int kMaxChunk = 8192;            // past this, a chunk is limited by the memory bound anyway
 constexpr int kMlaRows = 64;               // the rows one sparse-attention read covers: its workspace is a few MB a
                                            // row, so a window reads its attention this many rows at a time
+constexpr int kIdxRows = kMlaRows;         // the rows one DSA indexer score/select pass covers: caps score scratch at
+                                           // kIdxRows * (context / kpool) floats instead of growing with the chunk
 constexpr int kKdaRows = 256;              // the tokens one KDA run gathers and scans in a launch
 constexpr int kPromptTile = 128;           // the identity row map's slack past the last row, the widest MMQ tile
 constexpr uint64_t kMargin = 1ull << 26;   // slack beside a chunk for what the plan still does not count (a few MB of
                                            // mmq activation rows and cudaMalloc rounding; the sparse attention's
                                            // workspace is no longer among them - check_fits carries it per token)
 
-/// The 4-byte units of device scratch the forward pass allocates for a window of `tokens` over a `context`-token
-/// sequence: the per-token rows, the per-token hyper-connection coefficients and mix workspace, and the per-window
-/// pieces - of which the score row and the pool member table grow with the context.
+/// The 4-byte units of device scratch the forward pass allocates linearly with `tokens`: the per-token rows, the
+/// per-token hyper-connection coefficients and mix workspace, and the per-window pieces.
 ///
-/// Every term here has a cudaMalloc of its own in GlmForward::grow(). What is NOT here is the sparse attention's
-/// workspace, whose size belongs to that kernel (`mla_sparse_workspace_floats`); a caller adding this to a free-memory
-/// budget adds that alongside, and the forward test checks the sum against what the pass really allocated.
+/// Every term here has a cudaMalloc of its own in GlmForward::grow(). What is NOT here are the capped per-run
+/// workspaces: the sparse attention's workspace (`mla_sparse_workspace_floats`), the KDA scan scratch (`kda_units`),
+/// and the DSA indexer's chunked score buffer (`idx_score_units`). A caller adding this to a free-memory budget books
+/// those alongside, and the forward test checks the sum against what the pass really allocated.
 /// cudaMalloc's own rounding to 256 bytes is counted as slack below.
 inline uint64_t window_units(const Geometry& g, uint64_t context, int tokens) {
+    (void) context;
     const uint64_t T = (uint64_t) (tokens > 0 ? tokens : 0);
     const uint64_t E = (uint64_t) g.n_embd, D = (uint64_t) g.n_head * g.kda_head_dim;
     const uint64_t idw = (uint64_t) g.idx_dim;
-    const uint64_t n_pool = g.kpool > 0 ? context / (uint64_t) g.kpool : 0;
     const uint64_t n_top = g.kpool > 0 ? (uint64_t) g.idx_top_k / (uint64_t) g.kpool : 0;
     const uint64_t sh = (uint64_t) g.n_ff_exp * g.n_shared;
     const uint64_t wide = (uint64_t) (g.n_ff > g.n_ff_exp ? g.n_ff : g.n_ff_exp);
@@ -91,11 +93,17 @@ inline uint64_t window_units(const Geometry& g, uint64_t context, int tokens) {
                               + 4 * g.kpool * idw                      // the pool staging's slack
                               + kPromptTile + 3 * 4608 + 9 * 64;       // the prompt path's tile slack, its q8_1 blocks'
                                                                         // fixed part and its blocks' rounding
-    // The per-token score row and the pool member table: what the context, not the chunk, decides.
-    const uint64_t context_rows = n_pool * (T + (uint64_t) g.kpool);
     // cudaMalloc's per-block rounding, counted for every block grow() asks for.
     const uint64_t rounding = (T + 1 + (g.nextn > 0 ? 2 : 0)) * 64;
-    return T * per_token + context_rows + per_window + rounding;
+    return T * per_token + per_window + rounding;
+}
+
+/// The 4-byte units a window of `tokens` takes for the DSA indexer's score buffer: at most kIdxRows rows of
+/// `context / kpool` floats, booked beside window_units since it stops growing at kIdxRows.
+inline uint64_t idx_score_units(const Geometry& g, uint64_t context, int tokens) {
+    if (tokens <= 0 || g.kpool <= 0) return 0;
+    const uint64_t R = (uint64_t) (tokens < kIdxRows ? tokens : kIdxRows);
+    return R * (context / (uint64_t) g.kpool);
 }
 
 /// The 4-byte units a window of `tokens` takes for its KDA runs: kKdaRows tokens' conv rows and fronts at most, and

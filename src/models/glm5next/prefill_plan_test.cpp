@@ -52,14 +52,17 @@ int main() {
     const Geometry g = tiny();
     const uint64_t ctx = 1024;
 
-    // the cost of a window rises with its length, and a longer context costs more at the same length because the
-    // indexer scores every pool the sequence can fill
+    // the cost of a window rises with its length; the indexer's score scratch grows with both context and length up
+    // to kIdxRows, then caps so long contexts do not grow per token past kIdxRows
     check(window_units(g, ctx, 1) < window_units(g, ctx, 2), "a longer window costs more");
     check(window_units(g, ctx, 4) < window_units(g, ctx, 8), "and keeps rising");
-    check(window_units(g, 8 * ctx, 1) > window_units(g, ctx, 1), "a longer context costs more at one token");
-    const uint64_t per_ctx = window_units(g, 8 * ctx, 1) - window_units(g, ctx, 1);
-    check(window_units(g, 8 * ctx, 8) - window_units(g, ctx, 8) > per_ctx,
-          "the context term is paid per token, not once per window");
+    check(window_units(g, 8 * ctx, 8) == window_units(g, ctx, 8), "linear window_units is independent of context");
+    check(idx_score_units(g, 8 * ctx, 1) > idx_score_units(g, ctx, 1), "indexer score scratch grows with context");
+    const uint64_t per_ctx = idx_score_units(g, 8 * ctx, 1) - idx_score_units(g, ctx, 1);
+    check(idx_score_units(g, 8 * ctx, 8) - idx_score_units(g, ctx, 8) == 8 * per_ctx,
+          "indexer score scratch grows linearly with tokens below kIdxRows");
+    check(idx_score_units(g, 8 * ctx, kIdxRows * 4) == idx_score_units(g, 8 * ctx, kIdxRows),
+          "indexer score scratch caps at kIdxRows rows");
     check(window_bytes(g, ctx, 1) == 4ull * window_units(g, ctx, 1), "the byte count is the unit count");
 
     // a recommended chunk fits, by the plan's own arithmetic, over a range of free memory
@@ -100,8 +103,10 @@ int main() {
     check(window_bytes(r, 4096, 512) > window_bytes(r, 4096, 256), "the real geometry scales with the chunk");
     const int at_128k = max_chunk(r, 128 * 1024, 8ull << 30);
     check(at_128k >= 1, "the real geometry carries a chunk in 8 GiB at a 128k context");
-    check(at_128k <= max_chunk(r, 8 * 1024, 8ull << 30),
-          "a longer context asks for a shorter chunk: the indexer's score rows grow with it");
+    check(idx_score_units(r, 1024 * 1024, 8192) == idx_score_units(r, 1024 * 1024, kIdxRows),
+          "at 1M context, indexer score scratch stays capped at kIdxRows rows");
+    check(4ull * idx_score_units(r, 1024 * 1024, 8192) == 64ull << 20,
+          "at 1M context with kpool=4, score scratch is 64 MiB");
     // the release pack's own situation, at the context its first run asked for: a gigabyte free and the sparse
     // attention's workspace priced per token still leaves a window. It refused every prompt before, at any length.
     check(max_chunk(r, 512, 1ull << 30, 1ull << 18) >= 1, "a gigabyte free carries a window at the real widths");

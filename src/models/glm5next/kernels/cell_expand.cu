@@ -22,7 +22,7 @@ __global__ void cell_expand_kernel(const int32_t* __restrict__ top_pools, const 
             const int ps = j / kpool, s = j % kpool;
             const int32_t pool = top_pools[(size_t) t * n_top_pool + ps];
             if (pool >= 0 && pool < n_pool) {
-                const int32_t m = pool_idxs[(size_t) s * n_pool + pool];
+                const int32_t m = pool_idxs ? pool_idxs[(size_t) s * n_pool + pool] : (pool * kpool + s);
                 cell = (m != sentinel) ? m : -1;
             }
         } else if (use_tail) {

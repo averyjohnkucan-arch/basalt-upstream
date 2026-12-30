@@ -73,13 +73,12 @@ struct GlmForward::Scratch {
     float *rweights = nullptr;   // [T][n_used]
     int32_t *rids = nullptr;     // [T][n_used]
 
-    float *scores = nullptr;     // [T][n_pool]
+    float *scores = nullptr;     // [min(T, kIdxRows)][n_pool]
     int32_t *sel_pools = nullptr;  // [T][n_top_pool] the pools the indexer chose
     int32_t *ids = nullptr;      // [T][n_sel] the cells mla_sparse attends
     int32_t *out_n = nullptr;    // [T]
     int32_t *pos_i32 = nullptr;  // [T]
     int32_t *cache_len = nullptr;  // [T]
-    int32_t *pool_idxs = nullptr;  // [kpool][n_pool] each pool's member cells
     int32_t *tail_idxs = nullptr;  // [kpool-1][T]
 };
 

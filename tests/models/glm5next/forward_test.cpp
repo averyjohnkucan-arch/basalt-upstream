@@ -385,6 +385,7 @@ int main() {
             const int n_sel = basalt::models::glm5next::cell_expand_n_sel(geo.kpool, n_top, true);
             const uint64_t bound =
                 basalt::models::glm5next::prefillp::window_units(geo, sess->context(), fwd->window_cap()) +
+                basalt::models::glm5next::prefillp::idx_score_units(geo, sess->context(), fwd->window_cap()) +
                 basalt::models::glm5next::mla_sparse_workspace_floats(
                     std::min(fwd->window_cap(), basalt::models::glm5next::prefillp::kMlaRows), geo.n_head, n_sel) +
                 basalt::models::glm5next::prefillp::kda_units(geo, fwd->window_cap());

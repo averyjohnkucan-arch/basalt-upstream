@@ -331,7 +331,6 @@ void GlmForward::free_scratch() {
     scratch_blocks_.clear();
     scratch_units_ = 0;
     cap_ = 0;
-    pool_table_n_ = -1;   // the cell tables lived in the blocks just freed
     tail_pos_ = -1;
     tail_T_ = -1;
     if (prompt_) prompt_->forget();
@@ -448,13 +447,12 @@ bool GlmForward::grow(int max_tokens, std::string& err) {
     good &= alloc(&s->rlogits, (size_t) T * geo_.n_expert, "router logits");
     good &= alloc(&s->rweights, (size_t) T * geo_.n_used, "router weights");
     good &= alloc_i(&s->rids, (size_t) T * geo_.n_used, "expert ids");
-    good &= alloc(&s->scores, (size_t) T * n_pool_max, "indexer scores");
+    good &= alloc(&s->scores, (size_t) std::min(T, prefillp::kIdxRows) * n_pool_max, "indexer scores");
     good &= alloc_i(&s->sel_pools, (size_t) T * n_top_max, "chosen pools");
     good &= alloc_i(&s->ids, (size_t) T * n_sel_max, "attended cells");
     good &= alloc_i(&s->out_n, (size_t) T, "chosen pool counts");
     good &= alloc_i(&s->pos_i32, (size_t) T, "positions");
     good &= alloc_i(&s->cache_len, (size_t) T, "cache lengths");
-    good &= alloc_i(&s->pool_idxs, (size_t) KP * n_pool_max, "pool members");
     good &= alloc_i(&s->tail_idxs, (size_t) std::max(1, KP - 1) * T, "tail cells");
     // a prompt chunk's routed experts, batched per expert: a decode window never takes that path
     if (good && prompt_ && T > kExpertRows)
