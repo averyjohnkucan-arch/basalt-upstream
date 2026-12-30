@@ -40,7 +40,8 @@ public:
     size_t device_weight_bytes() const;
     int width() const;
 
-    /// Test hook: makes the next `stage*` see the driver refuse page-locked memory and fall back to resident weights.
+    /// Test hook: makes the next `stage*` see the driver refuse page-locked memory and stream from pageable host
+    /// memory within the same two device layer slots.
     void set_fail_pinned_weights(bool fail);
 
     /// Computes the ImagePlan using this projector's patch, merge, min_pixels, and max_pixels metadata.

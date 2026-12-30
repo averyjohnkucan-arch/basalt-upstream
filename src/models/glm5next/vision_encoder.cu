@@ -519,7 +519,7 @@ struct VisionEncoder::Impl {
             return false;
         }
         std::memset(host_image, 0, wbytes);
-        streamable = host_pinned && layers > 2;
+        streamable = layers > 2;
 
         auto read_f32_or_bf16 = [&](const std::string& name, int64_t elems, float* dst, bool add) -> bool {
             const basalt::vision::TensorRef* t = m.find(name);

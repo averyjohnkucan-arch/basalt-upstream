@@ -352,12 +352,13 @@ void run_encoder_case(const TempDir& tmp, int layers, uint32_t seed) {
     std::string err;
     check(mp.open(basalt::core::FileRange(path), err, kVisionProjector), "open synthetic " + std::to_string(layers) + "L glm5v");
 
-    VisionEncoder streamed, resident;
-    resident.set_fail_pinned_weights(true);
+    VisionEncoder streamed, pageable;
+    pageable.set_fail_pinned_weights(true);
     std::string serr, rerr;
-    check(streamed.stage_mmproj(mp, PROJ, serr, false) && resident.stage_mmproj(mp, PROJ, rerr, false),
-          std::to_string(layers) + "L stage streamed & resident");
-    check(!resident.weights_pinned() && !resident.streamable(), std::to_string(layers) + "L forced-pageable is resident");
+    check(streamed.stage_mmproj(mp, PROJ, serr, false) && pageable.stage_mmproj(mp, PROJ, rerr, false),
+          std::to_string(layers) + "L stage pinned & pageable");
+    check(!pageable.weights_pinned() && pageable.streamable() == (layers > 2),
+          std::to_string(layers) + "L pin-refusal keeps 2-layer streaming mode");
 
     ImagePlan pl;
     check(streamed.plan_for(84, 56, pl, serr), std::to_string(layers) + "L plan 84x56");
@@ -367,17 +368,19 @@ void run_encoder_case(const TempDir& tmp, int layers, uint32_t seed) {
     for (float& x : patches) x = nd(rng);
 
     std::vector<float> s_out, r_out, s_out2;
-    check(streamed.encode_patches(patches, pl, s_out, serr) && resident.encode_patches(patches, pl, r_out, rerr),
+    check(streamed.encode_patches(patches, pl, s_out, serr) && pageable.encode_patches(patches, pl, r_out, rerr),
           std::to_string(layers) + "L encode 84x56 (24 patches, 6 tokens)");
-    if (streamed.weights_pinned()) {
-        check(streamed.layers_streamed() && !resident.layers_streamed(),
-              std::to_string(layers) + "L streamed uses 2-layer slots");
-        check(streamed.device_weight_bytes() < resident.device_weight_bytes(),
-              std::to_string(layers) + "L 2-layer weights smaller than resident (" +
+    check(streamed.layers_streamed() == (layers > 2) && pageable.layers_streamed() == (layers > 2),
+          std::to_string(layers) + "L pinned and pageable use 2-layer slots");
+    check(pageable.device_weight_bytes() == streamed.device_weight_bytes(),
+          std::to_string(layers) + "L pin-refusal keeps exact two-slot VRAM budget");
+    if (layers > 2) {
+        check(streamed.device_weight_bytes() < streamed.weights_bytes(),
+              std::to_string(layers) + "L 2-layer weights smaller than full tower (" +
                   std::to_string(streamed.device_weight_bytes() >> 20) + " vs " +
-                  std::to_string(resident.device_weight_bytes() >> 20) + " MiB)");
+                  std::to_string(streamed.weights_bytes() >> 20) + " MiB)");
     }
-    check(bitwise(s_out, r_out), std::to_string(layers) + "L streamed vs resident bitwise match");
+    check(bitwise(s_out, r_out), std::to_string(layers) + "L pinned vs pageable streamed bitwise match");
 
     const auto ref = oracle_forward(W, layers, patches, pl);
     const double err_l2 = rel_l2(s_out, ref);
@@ -399,8 +402,8 @@ void run_encoder_case(const TempDir& tmp, int layers, uint32_t seed) {
         for (float& x : big_patches) x = nd(rng);
         std::vector<float> s_big, r_big;
         check(streamed.encode_patches(big_patches, cpl, s_big, serr) &&
-                  resident.encode_patches(big_patches, cpl, r_big, rerr) && bitwise(s_big, r_big),
-              "4L multi-chunk (n>4096, m>1024) streamed vs resident bitwise match");
+                  pageable.encode_patches(big_patches, cpl, r_big, rerr) && bitwise(s_big, r_big),
+              "4L multi-chunk (n>4096, m>1024) pinned vs pageable streamed bitwise match");
     }
     // Also verify end-to-end decoded RGB Image path + warm_up = true on a non-square image requiring bicubic/padding.
     {
@@ -429,7 +432,7 @@ void run_encoder_case(const TempDir& tmp, int layers, uint32_t seed) {
     }
 
     streamed.release();
-    resident.release();
+    pageable.release();
 }
 
 void test_session_prefill_embeddings(const TempDir& tmp) {
@@ -525,10 +528,15 @@ void test_session_prefill_embeddings(const TempDir& tmp) {
     if (!rd2.ok()) std::printf("  decode s2 error: %s\n", rd2.message.c_str());
     check(rd1.ok() && rd2.ok(), "decode after prefill_embeddings");
 
+    bool finite = true;
     double max_diff = 0.0;
-    for (int v = 0; v < V_tiny; ++v) max_diff = std::max(max_diff, (double) std::fabs(lg1[(size_t) v] - lg2[(size_t) v]));
-    std::printf("  prefill_embeddings vs text logits max_diff=%.4e picks=%d/%d\n", max_diff, pick1, pick2);
-    check(std::isfinite(max_diff) && max_diff < 5e-2 && pick1 == pick2,
+    for (int v = 0; v < V_tiny; ++v) {
+        if (!std::isfinite(lg1[(size_t) v]) || !std::isfinite(lg2[(size_t) v])) finite = false;
+        else max_diff = std::max(max_diff, (double) std::fabs(lg1[(size_t) v] - lg2[(size_t) v]));
+    }
+    std::printf("  prefill_embeddings vs text logits max_diff=%.4e finite=%d picks=%d/%d\n", max_diff, (int) finite,
+                pick1, pick2);
+    check(finite && std::isfinite(max_diff) && max_diff < 5e-2 && pick1 == pick2,
           "prefill_embeddings matches text embeddings through full GlmSession");
 
     // Verify encode_image refuses cleanly when started without --vision.
