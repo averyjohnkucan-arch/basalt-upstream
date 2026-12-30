@@ -4,6 +4,7 @@
 
 #include "basalt/model/adapter.hpp"
 #include "basalt/kernels/iq_kernels.hpp"   // NativeExpertLayout, the packed expert rows the card computes
+#include "models/glm5next/cache.hpp"
 #include "models/glm5next/pack.hpp"
 
 #include <cstdint>
@@ -97,6 +98,8 @@ public:
     bool wide_windows_asked() const { return req_.spec >= 2; }
     /// Whether the engine means to draft with the block's own experts: only then is it worth loading GiB of them.
     bool drafting_asked() const { return req_.draft; }
+    /// KV cache storage precision chosen for this load (`fp8`, `fp8-idx4`, or `f32`).
+    KvFormat kv_format() const { return kv_fmt_; }
 
 private:
     /// Opens the pack and allocates every dense tensor, their reads queued in `reads`.
@@ -121,6 +124,7 @@ private:
     int device_ = 0;
     int read_fd_ = -1;   ///< kept open for the loader's reads of the dense tensors
     model::LoadRequest req_;   ///< the cards, the tier's flags and the session count the start asked for
+    KvFormat kv_fmt_ = KvFormat::Fp8;
     uint64_t cache_bytes_ = 0;  ///< one session's caches, which the tier leaves room for beside its places
     uint64_t footprint_ = 0;    ///< what the forward pass holds on the card outside a window, this pack's measure
     std::shared_ptr<core::ExpertTier> tier_;

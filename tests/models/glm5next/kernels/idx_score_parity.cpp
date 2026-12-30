@@ -5,6 +5,7 @@
 // (p < (pos+1)/pool, -INFINITY beyond it) and that a token's scores do not depend on its window. Model geometry
 // 32 heads x 128, pool 4; 5 heads x 64 pool 3 as an asymmetric canary.
 #include "models/glm5next/kernels/idx_score.hpp"
+#include "models/glm5next/kernels/kpool.hpp"
 
 #include <cuda_runtime.h>
 
@@ -67,7 +68,7 @@ int main() {
     }
 
     struct Geom { int n_head, head_dim, pool; };
-    const Geom geoms[] = {{32, 128, 4}, {5, 64, 3}};
+    const Geom geoms[] = {{32, 128, 4}, {5, 64, 3}, {4, 16, 2}};
     const int n_tokens = 2;
     const int n_pool = 37;
     const int32_t pos[2] = {19, 41};
@@ -160,6 +161,62 @@ int main() {
         std::printf("heads=%d dim=%d pool=%d: lone token against its window row: %.3e\n", g.n_head, g.head_dim,
                     g.pool, alone);
         check(alone < 1e-6f, "a token scored alone matches its row in the window");
+
+        // Quantized Fp8 and Fp8Idx4 round-trip: kpool_compress_kv (kpool=1 identity) -> idx_score
+        {
+            using basalt::models::glm5next::KvFormat;
+            std::vector<float> zgate((size_t) n_pool * g.head_dim, 0.0f), zape(g.head_dim, 0.0f);
+            float* d_zg = d_alloc(zgate.size() * 4);
+            float* d_za = d_alloc(zape.size() * 4);
+            cudaMemcpy(d_zg, zgate.data(), zgate.size() * 4, cudaMemcpyHostToDevice);
+            cudaMemcpy(d_za, zape.data(), zape.size() * 4, cudaMemcpyHostToDevice);
+            for (KvFormat fmt : {KvFormat::Fp8, KvFormat::Fp8Idx4}) {
+                const size_t rb = basalt::models::glm5next::idx_row_bytes(g.head_dim, fmt);
+                uint8_t* d_qp = (uint8_t*) d_alloc((size_t) n_pool * rb);
+                basalt::models::glm5next::kpool_compress_kv(d_pooled, d_zg, d_za, d_qp, 0, n_pool, 1, g.head_dim, fmt, 0);
+                basalt::models::glm5next::idx_score(d_iq, d_w, d_qp, d_pos, d_scores, n_tokens, n_pool, g.n_head,
+                                                    g.head_dim, g.pool, w_scale, fmt, 0);
+                check(cudaGetLastError() == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess,
+                      "quantized idx_score runs");
+                std::vector<float> qgpu(gpu.size());
+                cudaMemcpy(qgpu.data(), d_scores, qgpu.size() * 4, cudaMemcpyDeviceToHost);
+
+                bool qvis_bad = false;
+                double dot = 0.0, na = 0.0, nb = 0.0;
+                for (size_t i = 0; i < qgpu.size(); ++i) {
+                    const float a = qgpu[i], b = cpu[i];
+                    const bool ai = std::isinf(a) && a < 0, bi = std::isinf(b) && b < 0;
+                    if (ai != bi) qvis_bad = true;
+                    else if (!ai) {
+                        dot += (double) a * b;
+                        na += (double) a * a;
+                        nb += (double) b * b;
+                    }
+                }
+                const double cos = (na > 0.0 && nb > 0.0) ? dot / std::sqrt(na * nb) : 1.0;
+                std::printf("heads=%d dim=%d pool=%d [%s]: cos=%.5f\n", g.n_head, g.head_dim, g.pool,
+                            basalt::models::glm5next::kv_format_name(fmt), cos);
+                check(!qvis_bad, "quantized idx_score visibility (-inf) matches oracle");
+                check(cos > (fmt == KvFormat::Fp8 ? 0.995 : 0.97), "quantized idx_score correlates with FP32 oracle");
+
+                float qalone = 0.0f;
+                for (int t = 0; t < n_tokens; ++t) {
+                    basalt::models::glm5next::idx_score(d_iq + (size_t) t * g.n_head * g.head_dim,
+                                                        d_w + (size_t) t * g.n_head, d_qp, d_pos + t, d_one, 1, n_pool,
+                                                        g.n_head, g.head_dim, g.pool, w_scale, fmt, 0);
+                    check(cudaGetLastError() == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess,
+                          "quantized lone idx_score runs");
+                    cudaMemcpy(one.data(), d_one, n_pool * 4, cudaMemcpyDeviceToHost);
+                    for (int p = 0; p < n_pool; ++p)
+                        if (!std::isinf(one[p]))
+                            qalone = std::fmax(qalone, std::fabs(one[p] - qgpu[(size_t) t * n_pool + p]));
+                }
+                check(qalone < 1e-6f, "quantized lone token matches its window row");
+                cudaFree(d_qp);
+            }
+            cudaFree(d_zg);
+            cudaFree(d_za);
+        }
         cudaFree(d_one);
         cudaFree(d_iq); cudaFree(d_w); cudaFree(d_pooled); cudaFree(d_pos); cudaFree(d_scores);
     }

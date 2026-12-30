@@ -52,9 +52,13 @@ public:
     // The window's rows are the start's call: --spec 0 or 1 decodes one row at a time, --spec 2 asks the pack's next-n
     // block for a draft beside the token the model already picked (the block holds one, so more than 2 is that).
 
+    model::KvFormats kv_formats() const override { return {{"fp8"}, {"fp8-idx4"}, {"f32"}}; }
+
     // The caches of the whole --max-context are allocated at start and held (they never grow or shrink), so any --kv-pool floor
     // is met already.
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
+        if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt glm5next")) return code;
+        if (o.kv.empty()) o.kv = model::kv_default(kv_formats());
         if (o.kv_floor != 0)
             basalt::log::info("basalt glm5next", "--kv-pool %s: the KV of the whole --max-context is allocated at start and held, so the floor is held already",
                               core::kv_floor_text(o.kv_floor).c_str());

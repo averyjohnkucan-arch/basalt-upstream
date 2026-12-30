@@ -309,8 +309,18 @@ A layer's projections of one input share one q8_1 quantization, and every reader
 quantizes its own input into the same block; a product in between would hand the next reader another activation's
 blocks.
 
+## KV cache formats (`--kv`)
+
+`--kv` controls the storage format for MLA compressed latents (`kv_lora = 512`) and pooled DSA indexer keys (`idx_dim = 128`). KDA recurrent state, causal-conv windows, and unpooled pending indexer rows remain FP32.
+
+| `--kv` | MLA latent row | Pooled indexer row | 1M-context cache (1 slot) |
+|---|---|---|---|
+| `fp8` *(default)* | Block-scaled FP8 (`E4M3` + `UE8M0`/32, 528 B) | Block-scaled FP8 (`E4M3` + `UE8M0`/32, 132 B) | `~6.68 GiB` |
+| `fp8-idx4` | Block-scaled FP8 (`E4M3` + `UE8M0`/32, 528 B) | Block-scaled NVFP4 (`E2M1` + `E4M3`/16, 72 B) | `~6.62 GiB` |
+| `f32` | FP32 (2,048 B) | FP32 (512 B) | `~25.52 GiB` |
+
 ## Not measured
 
-The model has no `gpu-mode split`, idle sleep, `--kv`, pictures or prompt skip. `--logprobs` with
+The model has no `gpu-mode split`, idle sleep, pictures or prompt skip. `--logprobs` with
 `K` is refused: the session reads a window's rows for the perplexity gate (`copy_logits`) but does not
 implement `row_logprobs`, so a request asking for `K` gets "this model keeps no logits".

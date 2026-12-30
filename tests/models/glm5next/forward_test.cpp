@@ -20,6 +20,7 @@
 #include "models/glm5next/session.hpp"
 #include "basalt/core/expert_tier.hpp"
 
+#include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/kernels/sampler.hpp"
@@ -132,7 +133,7 @@ int main() {
         check(mt && dt, "the fixture has the model's expert tier and the drafter's");
         if (mt && dt) {
             const auto has = [&](const std::string& w) { return words.find(" " + w + " ") != std::string::npos; };
-            check(has("kv=f32"), "the INFO words name the cache format");
+            check(has("kv=fp8"), "the INFO words name the cache format");
             check(has("spill_total=" + std::to_string(mt->spill().total + dt->spill().total)), "both tiers' experts are counted");
             check(has("spill_bytes=" + std::to_string(mt->spill().bytes + dt->spill().bytes)), "the spilled bytes are reported");
             check(dt->spill().total > 0, "the drafter's tier has experts of its own to count");
@@ -830,7 +831,8 @@ int main() {
     // The public start currently owns one slot; a second same-model session exercises the copy contract directly.
     {
         std::string ce;
-        auto copy = basalt::models::glm5next::make_session_impl(model, sess->caches().dims(), sess->context(), 1, ce);
+        auto copy = basalt::models::glm5next::make_session_impl(model, sess->caches().dims(), sess->context(), 1,
+                                                                sess->caches().kv_format(), ce);
         check(copy != nullptr, "a second session of the loaded model allocates");
         const int count = (int) std::min<uint64_t>(17, sess->context() / 2);
         std::vector<int32_t> tokens((size_t) count);
@@ -911,6 +913,43 @@ int main() {
             }
         }
         if (!ce.empty()) std::printf("  session copy: %s\n", ce.c_str());
+    }
+
+    // --- KV formats (fp8, fp8-idx4, f32): finite logits + save_cells / restore_cells round-trip + cross-format refusal
+    std::vector<basalt::core::ConversationKv> prev_saved;
+    for (const char* kv : {"fp8", "fp8-idx4", "f32"}) {
+        basalt::models::glm5next::GlmModel km;
+        basalt::core::LoadPlan kplan;
+        std::vector<std::unique_ptr<basalt::model::ModelSession>> kss;
+        basalt::model::LoadRequest kr;
+        kr.paths = {path};
+        kr.kv = kv;
+        std::string kerr;
+        const bool ok_open = km.plan(kr, kplan, kss).ok() && basalt::core::Loader{}.run(kplan, kerr) &&
+                             km.attach(kr, kss).ok() && !kss.empty();
+        check(ok_open, (std::string("kv=") + kv + " opens").c_str());
+        if (!ok_open) continue;
+        auto* ks = static_cast<basalt::models::glm5next::GlmSession*>(kss[0].get());
+        const std::vector<int32_t> p4 = {0, 1, 2, 0};
+        basalt::model::PrefillRequest pr4;
+        pr4.tokens = p4.data();
+        pr4.n_tokens = (int) p4.size();
+        pr4.pos = 0;
+        check(ks->prefill_chunk(pr4).ok(), (std::string("kv=") + kv + " prefills 4 tokens").c_str());
+        std::vector<float> lg(vocab, 0.f);
+        const int32_t t4 = 1;
+        basalt::model::DecodeRequest dr4;
+        dr4.tokens = &t4;
+        dr4.n_tokens = 1;
+        dr4.pos = 4;
+        dr4.logits = lg.data();
+        check(ks->decode_window(dr4).ok() && all_finite(lg), (std::string("kv=") + kv + " decodes finite logits").c_str());
+        std::vector<basalt::core::ConversationKv> saved;
+        check(ks->save_cells(saved, 5).ok() && !saved.empty(), (std::string("kv=") + kv + " save_cells").c_str());
+        if (!prev_saved.empty())
+            check(!ks->restore_cells(prev_saved, 5).ok(), (std::string("kv=") + kv + " refuses cross-format restore_cells").c_str());
+        check(ks->restore_cells(saved, 5).ok(), (std::string("kv=") + kv + " restore_cells").c_str());
+        prev_saved = std::move(saved);
     }
 
     if (g_failures != 0) {

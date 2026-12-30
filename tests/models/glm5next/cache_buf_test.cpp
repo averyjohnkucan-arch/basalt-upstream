@@ -113,6 +113,22 @@ int main() {
     c.free();
     check(c.empty() && c.bytes() == 0, "free empties the caches");
 
+    // Quantized KV formats: Fp8 and Fp8Idx4 byte totals and byte strides match cache_bytes / row_bytes
+    for (KvFormat fmt : {KvFormat::Fp8, KvFormat::Fp8Idx4}) {
+        check(c.alloc(dims, context, n_seq, err, fmt), "quantized caches allocate");
+        check(c.kv_format() == fmt, "kv_format matches");
+        check(c.bytes() == cache_bytes(dims, context, n_seq, fmt), "quantized allocated bytes == cache_bytes");
+        check(c.mla_row_bytes() == mla_row_bytes(dims.kv_lora, fmt), "quantized mla_row_bytes matches");
+        check(c.idx_row_bytes() == idx_row_bytes(dims.idx_dim, fmt), "quantized idx_row_bytes matches");
+        check(c.mla_latent_bytes(1, 0) - c.mla_latent_bytes(0, 0) ==
+                  (ptrdiff_t)((size_t) dims.n_mla * context * c.mla_row_bytes()),
+              "quantized MLA byte sequence stride");
+        check(c.idx_pooled_bytes(1, 0) - c.idx_pooled_bytes(0, 0) ==
+                  (ptrdiff_t)((size_t) dims.n_idx * pools * c.idx_row_bytes()),
+              "quantized indexer byte sequence stride");
+        c.free();
+    }
+
     if (g_failures != 0) {
         std::printf("CACHE BUF TEST: %d FAILURES\n", g_failures);
         return 1;

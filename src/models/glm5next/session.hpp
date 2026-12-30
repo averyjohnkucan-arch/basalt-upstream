@@ -23,7 +23,8 @@ class GlmForward;
 /// The per-batch DSA/attention scratch is sized and owned by the forward pass this session builds on first use.
 class GlmSession final : public model::ModelSession {
 public:
-    GlmSession(GlmModel& model, const CacheDims& dims, uint64_t context, int n_seq, std::string& err);
+    GlmSession(GlmModel& model, const CacheDims& dims, uint64_t context, int n_seq, std::string& err,
+               KvFormat kv_fmt = KvFormat::F32);
     ~GlmSession() override;
 
     GlmSession(const GlmSession&) = delete;
@@ -135,6 +136,10 @@ private:
 
 /// Factory mirroring ds41's `make_session_impl`: builds one ready session, or null with `err` set.
 std::unique_ptr<model::ModelSession> make_session_impl(GlmModel& model, const CacheDims& dims,
-                                                       uint64_t context, int n_seq, std::string& err);
+                                                       uint64_t context, int n_seq, KvFormat kv_fmt, std::string& err);
+inline std::unique_ptr<model::ModelSession> make_session_impl(GlmModel& model, const CacheDims& dims,
+                                                              uint64_t context, int n_seq, std::string& err) {
+    return make_session_impl(model, dims, context, n_seq, KvFormat::F32, err);
+}
 
 }  // namespace basalt::models::glm5next
