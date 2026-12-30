@@ -264,13 +264,13 @@ bool GlmForward::proj_mmq(const DevTensor& w, const float* x, float* y, int T, i
     }
     if (mmq_ids_n_ != T) {
         mmq::iota(mmq_ids_, T, session_.stream());
+        const int32_t b[2] = {0, T};   // one matrix, so one expert's rows are all of them
+        if (!ck(cudaMemcpyAsync(mmq_bounds_, b, sizeof(b), cudaMemcpyHostToDevice, session_.stream()),
+                "wide-window bounds", err))
+            return false;
         mmq_ids_n_ = T;
     }
     mmq::quantize(x, nullptr, mmq_xq_, w.type, K, K, T, session_.stream());
-    host_bounds_ = {0, T};  // one matrix, so one expert's rows are all of them
-    if (!ck(cudaMemcpyAsync(mmq_bounds_, host_bounds_.data(), host_bounds_.size() * sizeof(int32_t),
-                            cudaMemcpyHostToDevice, session_.stream()), "wide-window bounds", err))
-        return false;
     mmq::Product p;
     p.w = wdev;
     p.type = w.type;
@@ -405,21 +405,21 @@ bool GlmForward::embed(const int32_t* tokens, int T, float* out, std::string& er
               " its shape claims";
         return false;
     }
-    std::vector<float> host((size_t) T * E);
-    std::vector<uint8_t> buf(te->type == kF32 ? 0 : row);
+    embed_host_.resize((size_t) T * E);
+    embed_raw_.resize(te->type == kF32 ? 0 : (size_t) row);
     for (int t = 0; t < T; ++t) {
         const int32_t v = tokens[t];
         if (v < 0 || v >= (int32_t) geo_.n_vocab) {
             err = "glm5next forward: token id " + std::to_string(v) + " is outside the pack's vocab";
             return false;
         }
-        float* dst = host.data() + (size_t) t * E;
-        void* raw = te->type == kF32 ? (void*) dst : (void*) buf.data();
+        float* dst = embed_host_.data() + (size_t) t * E;
+        void* raw = te->type == kF32 ? (void*) dst : (void*) embed_raw_.data();
         if (!platform::pread_all(model_.read_fd(), raw, row, te->offset + (uint64_t) v * row)) {
             err = "glm5next forward: cannot read the embedding of token " + std::to_string(v);
             return false;
         }
-        const uint8_t* p = buf.data();
+        const uint8_t* p = embed_raw_.data();
         if (te->type == kQ8_0)
             for (int b = 0; b < E / 32; ++b) dequantize_q8_0(p + b * 34, dst + b * 32);
         else if (te->type == kQ4_K)
@@ -429,7 +429,7 @@ bool GlmForward::embed(const int32_t* tokens, int T, float* out, std::string& er
         else if (te->type == kQ6_K)
             for (int b = 0; b < E / 256; ++b) dequantize_q6_K(p + b * 210, dst + b * 256);
     }
-    return ck(cudaMemcpyAsync(out, host.data(), host.size() * sizeof(float), cudaMemcpyHostToDevice,
+    return ck(cudaMemcpyAsync(out, embed_host_.data(), embed_host_.size() * sizeof(float), cudaMemcpyHostToDevice,
                               session_.stream()), "embedding", err);
 }
 
