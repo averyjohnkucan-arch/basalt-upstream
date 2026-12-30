@@ -217,6 +217,22 @@ STQ_FORCEINLINE __m256i stq_dpwssd(__m256i acc, __m256i w, __m256i q) {
 template<int NT>
 STQ_FORCEINLINE void accum_quarter(const __m256i (&w_pair)[2][2], const __m256i (&qa)[8][NT], const __m256i (&qb)[8][NT],
                                    int kh, __m256 (&bsum)[NT]) {
+    if constexpr (NT == 2) {
+        // Two independent int32 accumulator chains per token halve the 4-deep vpdpwssd latency chain while staying
+        // spill-free (4 YMM accumulators + 2 weight registers).
+        __m256i acc0[2] = {_mm256_setzero_si256(), _mm256_setzero_si256()};
+        __m256i acc1[2] = {_mm256_setzero_si256(), _mm256_setzero_si256()};
+        for (int dk = 0; dk < 2; ++dk) {
+            const int k = 2 * kh + dk;
+            acc0[0] = stq_dpwssd(acc0[0], w_pair[dk][0], qa[k][0]);
+            acc0[1] = stq_dpwssd(acc0[1], w_pair[dk][0], qa[k][1]);
+            acc1[0] = stq_dpwssd(acc1[0], w_pair[dk][1], qb[k][0]);
+            acc1[1] = stq_dpwssd(acc1[1], w_pair[dk][1], qb[k][1]);
+        }
+        bsum[0] = _mm256_add_ps(bsum[0], _mm256_cvtepi32_ps(_mm256_add_epi32(acc0[0], acc1[0])));
+        bsum[1] = _mm256_add_ps(bsum[1], _mm256_cvtepi32_ps(_mm256_add_epi32(acc0[1], acc1[1])));
+        return;
+    }
     constexpr int kFirst = NT < 4 ? NT : 4;
     __m256i acc0[kFirst];
     for (int t = 0; t < kFirst; ++t) acc0[t] = _mm256_setzero_si256();
