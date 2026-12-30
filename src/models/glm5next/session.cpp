@@ -650,7 +650,7 @@ model::Result GlmSession::prefill_chunk(const model::PrefillRequest& r) {
 
 void GlmSession::open_ring(GlmForward* f, int total) {
     PromptMoe* pm = f->prompt_moe();
-    if (!pm || pm->ring_on() || total < kRingTokens) return;
+    if (!pm || pm->ring_on() || total < kRingTokens || pm->ring_bytes() == 0) return;
     // The ring and the chunk the prompt wants beside it, out of the tier's copies where the card has not that much free:
     // the copies come back when the prompt ends. A tier that cannot lend part of its arena keeps it, and the chunks
     // stage their experts per launch.

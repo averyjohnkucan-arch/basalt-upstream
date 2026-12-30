@@ -947,6 +947,54 @@ int main() {
         std::vector<basalt::core::ConversationKv> saved;
         check(ks->save_cells(saved, 5).ok() && !saved.empty(), (std::string("kv=") + kv + " save_cells").c_str());
         check(ks->restore_cells(saved, 5).ok(), (std::string("kv=") + kv + " restore_cells").c_str());
+    // --- 3-tier prompt MoE parity (VRAM + pinned RAM + direct file reads) for both short (T=16) and ahead (T=128)
+    //     chunks against the all-resident reference session.
+    {
+        auto run_prompt = [&](int diag_vram, int diag_ram, const std::vector<int32_t>& toks,
+                              std::vector<float>& out, const char* tag) {
+            basalt::models::glm5next::GlmModel m;
+            basalt::core::LoadPlan lp;
+            std::vector<std::unique_ptr<basalt::model::ModelSession>> ss;
+            basalt::model::LoadRequest lr;
+            lr.paths = {path};
+            lr.diag_tier_vram = diag_vram;
+            lr.diag_tier_ram = diag_ram;
+            std::string e;
+            const bool ok = m.plan(lr, lp, ss).ok() && basalt::core::Loader{}.run(lp, e) &&
+                            m.attach(lr, ss).ok() && !ss.empty();
+            check(ok, tag);
+            if (!ok) return false;
+            basalt::model::PrefillRequest pre;
+            pre.tokens = toks.data();
+            pre.n_tokens = (int) toks.size();
+            pre.total_tokens = (int) toks.size();
+            pre.pos = 0;
+            const bool pre_ok = ss[0]->prefill_chunk(pre).ok();
+            ss[0]->end_prompt();
+            check(pre_ok, tag);
+            if (!pre_ok) return false;
+            out.assign((size_t) vocab, 0.f);
+            const bool got = ss[0]->copy_logits(0, out.data()).ok();
+            check(got, tag);
+            return got;
+        };
+        for (int len : {16, 128}) {
+            std::vector<int32_t> toks((size_t) len);
+            for (int i = 0; i < len; ++i) toks[(size_t) i] = (i * 2 + 1) % vocab;
+            std::vector<float> ref, tiered;
+            const bool ok = run_prompt(-1, -1, toks, ref, "prompt MoE all-resident reference") &&
+                            run_prompt(4, 8, toks, tiered, "prompt MoE 3-tier VRAM+RAM+file");
+            if (ok) {
+                bool finite = ref.size() == tiered.size() && !ref.empty();
+                float max_diff = 0.f;
+                for (size_t i = 0; i < ref.size() && finite; ++i) {
+                    if (!std::isfinite(ref[i]) || !std::isfinite(tiered[i])) finite = false;
+                    else max_diff = std::max(max_diff, std::fabs(ref[i] - tiered[i]));
+                }
+                check(finite && max_diff < 1e-4f, len == 16 ? "short 3-tier prompt matches all-resident"
+                                                            : "ahead 3-tier prompt matches all-resident");
+            }
+        }
     }
 
     if (g_failures != 0) {

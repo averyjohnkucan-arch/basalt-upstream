@@ -106,7 +106,7 @@ private:
     model::Result check_fits(int n_tokens);
     /// A prompt of `total` tokens opens the prompt path's expert ring, the room for it and its chunk lent from the tier.
     void open_ring(GlmForward* f, int total);
-    static constexpr int kRingTokens = 1024;   ///< the shortest prompt that reads its experts through the ring
+    static constexpr int kRingTokens = 128;    ///< the shortest prompt that reads its experts through the ahead pool
 
     GlmModel& model_;
     int device_;

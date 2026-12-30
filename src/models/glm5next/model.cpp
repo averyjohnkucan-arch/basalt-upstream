@@ -6,6 +6,7 @@
 #include "basalt/artifact/gguf_reader.hpp"   // ggml_type_name, for the expert types a pack carries
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/direct_file.hpp"
 #include "basalt/platform/file.hpp"
 #include "models/glm5next/model.hpp"
 #include "models/glm5next/cache.hpp"
@@ -40,6 +41,7 @@ constexpr int kShortWindow = 1024;
 constexpr int kClaimsPerRow = 128;
 constexpr int kVictimHalfLife = 256;
 constexpr int kAdmitMargin = 2;
+constexpr int kHostRingPieces = 48;            // pinned host ring slots for file-backed prompt experts
 const ExpertLayer kNoExperts{};                // a layer the pack's expert layout does not list
 }  // namespace
 
@@ -51,6 +53,7 @@ GlmModel::~GlmModel() {
         if (t.ptr) cudaFree(t.ptr);
     if (h_rows_) cudaFreeHost(h_rows_);
     if (h_act_) cudaFreeHost(h_act_);
+    if (prompt_ring_) cudaFreeHost(prompt_ring_);
     if (read_fd_ >= 0) platform::close_fd(read_fd_);
 }
 
@@ -366,6 +369,31 @@ core::ExpertTierSpec GlmModel::tier_spec() const {
     return s;
 }
 
+bool GlmModel::set_prompt_ring(int pieces, std::string& err) {
+    if (pieces == prompt_ring_pieces_) return true;
+    if (prompt_ring_) {
+        cudaFreeHost(prompt_ring_);
+        prompt_ring_ = nullptr;
+    }
+    prompt_ring_pieces_ = 0;
+    prompt_ring_stride_ = 0;
+    if (pieces <= 0) return true;
+    const uint64_t base = prompt_stage_stride(pack_);
+    if (base == 0) return true;
+    const uint64_t align = std::max<uint64_t>(1, platform::DirectFile::alignment());
+    const size_t stride = (size_t) (((base + align - 1) / align + 1) * align);
+    if (cudaHostAlloc(reinterpret_cast<void**>(&prompt_ring_), (size_t) pieces * stride, cudaHostAllocPortable) !=
+        cudaSuccess) {
+        cudaGetLastError();
+        prompt_ring_ = nullptr;
+        err = "out of host memory for the prompt expert ring";
+        return false;
+    }
+    prompt_ring_pieces_ = pieces;
+    prompt_ring_stride_ = stride;
+    return true;
+}
+
 bool GlmModel::ensure_tier(core::LoadPlan& reads, std::string& err) {
     if (tier_ || pack_.experts.empty()) return true;
     // The pass's own buffers - the expert block's activations and scratch, the packed conv taps, and the fp32 copies it
@@ -396,7 +424,12 @@ bool GlmModel::ensure_tier(core::LoadPlan& reads, std::string& err) {
         h_rows_ = nullptr;
         return false;
     }
-    tier_ = std::make_shared<core::ExpertTier>(tier_spec());
+    core::ExpertTierSpec spec = tier_spec();
+    if (prompt_moe_usable(pack_)) {
+        spec.ring_pieces = kHostRingPieces;
+        spec.host.set_ring = [this](int pieces, std::string& e) { return set_prompt_ring(pieces, e); };
+    }
+    tier_ = std::make_shared<core::ExpertTier>(spec);
     const Geometry& g = pack_.geo;
     const int64_t ctx = req_.max_context > 0 ? req_.max_context : (int64_t) g.context_length;
     const int window_full = (int) std::min<int64_t>(prefillp::kMaxChunk, std::max<int64_t>(ctx, 1));

@@ -81,6 +81,11 @@ public:
     /// One expert block's activations in pinned memory, `kExpertRows` rows of `n_embd` floats: what a second card
     /// quantizes and multiplies for the experts it holds (core::PeerExperts::arm reads them where they are).
     float* host_act() const { return h_act_; }
+    /// Pinned host ring for file-backed prompt experts (allocated via ExpertTierSpec::host.set_ring only when
+    /// experts spill to the file; null when all experts fit in RAM or VRAM).
+    uint8_t* prompt_ring() const { return prompt_ring_; }
+    int prompt_ring_pieces() const { return prompt_ring_pieces_; }
+    size_t prompt_ring_stride() const { return prompt_ring_stride_; }
     /// One layer's packed expert rows as the card's grouped kernel reads them (blob_bytes checked against it at the
     /// open). Valid for every layer `has_experts` names.
     const kernels::NativeExpertLayout& expert_layout(int layer) const { return elayouts_[(size_t) layer]; }
@@ -113,6 +118,8 @@ private:
     bool ensure_draft_tier(core::LoadPlan& reads, std::string& err);
     /// Every routed layer's expert layout, checked against the pack's blob sizes and the grouped kernels' types.
     bool check_expert_layouts(std::string& err);
+    /// Allocates or resizes the pinned host ring for file-backed prompt experts (`pieces` page-aligned slots).
+    bool set_prompt_ring(int pieces, std::string& err);
     /// The drafter's block, checked weight by weight against the geometry, so a pack that carries half a block says so
     /// when it is loaded rather than when something first tries to draft.
     void check_draft_weights() const;
@@ -132,6 +139,9 @@ private:
     float* h_rows_ = nullptr;   ///< pinned: the CPU pool's expert rows, kExpertRows x n_used x n_embd
     float* h_rows_dev_ = nullptr;   ///< the same, as the card reads them
     float* h_act_ = nullptr;   ///< pinned, portable: one expert block's activations, as a second card reads them
+    uint8_t* prompt_ring_ = nullptr;   ///< pinned, portable: file-backed prompt experts read ahead
+    int prompt_ring_pieces_ = 0;
+    size_t prompt_ring_stride_ = 0;
     std::vector<kernels::NativeExpertLayout> elayouts_;   ///< per routed layer, in pack_.experts' order
     kernels::NativeExpertLayout draft_elayout_{};         ///< the drafter block's own, empty when it cannot be used
 };

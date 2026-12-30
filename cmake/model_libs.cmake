@@ -603,6 +603,7 @@ add_library(model_glm5next STATIC src/models/glm5next/adapter.cpp src/models/glm
                                   src/models/glm5next/cache_buf.cpp
                                   src/models/glm5next/session.cpp
                                   src/models/glm5next/prompt_moe.cpp
+                                  src/models/glm5next/prompt_moe_ahead.cpp
                                   src/models/glm5next/forward.cpp
                                   src/models/glm5next/forward_attn.cpp
                                   src/models/glm5next/forward_mlp.cpp
