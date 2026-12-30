@@ -340,7 +340,7 @@ __device__ __forceinline__ void rows2(const uint8_t* rowA, int row_bytes, int r,
 #pragma unroll
     for (int c = 0; c < NC; ++c) sA[c] = sB[c] = 0.0f;
     static_assert(KC == 80 || KC == 160, "a row is 2560 or 5120 values");
-#pragma unroll
+#pragma unroll 1
     for (int it = 0; it < KC / 32; ++it) {
         const int k = lane + 32 * it;
         const typename F::W wa = F::load(rowA, k, grid);
@@ -401,7 +401,7 @@ __device__ __forceinline__ void pair(const uint8_t* blob, int row, int e0, int e
         } else if (n == 2) {
             rows2<TY, 2, KC>(wr, rb, r, e, 2, ent_tok, xq, dst, n_ff, grid, lane);
             e += 2;
-        } else if (n == 3) {
+        } else if (KC != 160 && n == 3) {
             rows2<TY, 3, KC>(wr, rb, r, e, 3, ent_tok, xq, dst, n_ff, grid, lane);
             e += 3;
         } else {
@@ -445,7 +445,7 @@ inline constexpr int kGu2MinBlocks = KC != 160 || TG == 21 || TG == 22 ? 1
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
                                     : TG == TU && (TG == 16 || TG == 19) ? 2
 #endif
-                                    : TG == 16 && TU == 16 ? 4 : 3;
+                                    : TG == 18 && TU == 18 ? 2 : 3;
 
 // native_gu_multi_kernel's rows, GU2_ROWS a block; the same group stride.  TU: the up rows' type; KC: calls a row.
 template<int TG, int TU = TG, int KC = 80>

@@ -228,7 +228,7 @@ __global__ void __launch_bounds__(kTok * 64, kTok == 2 ? 6 : kTok == 4 ? 4 : 2)
 idx_score_tc_kernel(const float* __restrict__ iq, const float* __restrict__ iw,
                     const int32_t* __restrict__ pos, int n_tokens,
                     const uint8_t* __restrict__ ik, int n_comp, int ratio,
-                    float w_scale, float* __restrict__ scores) {
+                    float w_scale, float* __restrict__ scores, int block_size, float* __restrict__ bscore) {
     constexpr int kThreads = kTok * 64;
     extern __shared__ __align__(128) unsigned char tc_smem[];
     uint32_t* Bs = reinterpret_cast<uint32_t*>(tc_smem);
@@ -329,13 +329,50 @@ idx_score_tc_kernel(const float* __restrict__ iq, const float* __restrict__ iw,
         __syncthreads();
         if (half == 1 && tok < nt && lane < 4) {
             float* out_row = scores + (size_t) (t0 + tok) * n_comp;
+            float m_lo = -INFINITY, m_hi = -INFINITY;
 #pragma unroll
             for (int n = 0; n < 8; ++n) {
                 const int jj0 = n * 8 + lane * 2;
                 const int j0 = base + jj0;
-                if (j0 < n_eff) out_row[j0] = j0 < nv_tok ? (part[tok * kTcRows + jj0] + s_even[n]) : -INFINITY;
+                if (j0 < n_eff) {
+                    const float v0 = j0 < nv_tok ? (part[tok * kTcRows + jj0] + s_even[n]) : -INFINITY;
+                    out_row[j0] = v0;
+                    if (n < 4) m_lo = fmaxf(m_lo, v0);
+                    else m_hi = fmaxf(m_hi, v0);
+                }
                 const int j1 = j0 + 1;
-                if (j1 < n_eff) out_row[j1] = j1 < nv_tok ? (part[tok * kTcRows + jj0 + 1] + s_odd[n]) : -INFINITY;
+                if (j1 < n_eff) {
+                    const float v1 = j1 < nv_tok ? (part[tok * kTcRows + jj0 + 1] + s_odd[n]) : -INFINITY;
+                    out_row[j1] = v1;
+                    if (n < 4) m_lo = fmaxf(m_lo, v1);
+                    else m_hi = fmaxf(m_hi, v1);
+                }
+            }
+            if (bscore) {
+                m_lo = fmaxf(m_lo, __shfl_xor_sync(0xfu, m_lo, 2));
+                m_lo = fmaxf(m_lo, __shfl_xor_sync(0xfu, m_lo, 1));
+                m_hi = fmaxf(m_hi, __shfl_xor_sync(0xfu, m_hi, 2));
+                m_hi = fmaxf(m_hi, __shfl_xor_sync(0xfu, m_hi, 1));
+                if (lane == 0) {
+                    const int n_blk = (n_comp + block_size - 1) / block_size;
+                    if (block_size == 64) {
+                        const int b = base >> 6;
+                        float m = fmaxf(m_lo, m_hi);
+                        if (nv_tok > 0 && ((nv_tok - 1) >> 6) == b) m += 1e30f;
+                        bscore[(size_t) (t0 + tok) * n_blk + b] = m;
+                    } else {
+                        const int b0 = base >> 5;
+                        float m0 = m_lo;
+                        if (nv_tok > 0 && ((nv_tok - 1) >> 5) == b0) m0 += 1e30f;
+                        bscore[(size_t) (t0 + tok) * n_blk + b0] = m0;
+                        if (base + 32 < n_eff) {
+                            const int b1 = b0 + 1;
+                            float m1 = m_hi;
+                            if (nv_tok > 0 && ((nv_tok - 1) >> 5) == b1) m1 += 1e30f;
+                            bscore[(size_t) (t0 + tok) * n_blk + b1] = m1;
+                        }
+                    }
+                }
             }
         }
         stage ^= 1;
@@ -353,8 +390,9 @@ __global__ void __launch_bounds__(kL2Threads, 6) idx_score_l2_tc_kernel(
     const float* __restrict__ iq, const float* __restrict__ iw, const int32_t* __restrict__ pos,
     const uint8_t* __restrict__ ik, int n_comp, int ratio, int block_size,
     const int32_t* __restrict__ cand_ids, const int32_t* __restrict__ cand_n, float w_scale,
-    float* __restrict__ scores) {
+    float* __restrict__ scores, float* __restrict__ bscore) {
     extern __shared__ __align__(128) unsigned char l2_smem[];
+    __shared__ float bmax_half[2];
     uint32_t* Bs = reinterpret_cast<uint32_t*>(l2_smem);
     float* part = reinterpret_cast<float*>(Bs + (size_t) kBsStages * kTcRows * kIdxRowWords);
 
@@ -457,19 +495,49 @@ __global__ void __launch_bounds__(kL2Threads, 6) idx_score_l2_tc_kernel(
         }
         __syncthreads();
         if (half == 1 && lane < 4) {
+            float m = -INFINITY;
 #pragma unroll
             for (int n = 0; n < 4; ++n) {
                 const int jj0 = n_base + n * 8 + lane * 2;
                 const int ci0 = base + jj0;
                 if (ci0 < n_cand) {
                     const int j0 = all_blks ? ci0 : (cids[ci0 / block_size] * block_size + (ci0 % block_size));
-                    out_row[ci0] = (j0 >= 0 && j0 < nv) ? (part[jj0] + s_even[n]) : -INFINITY;
+                    const float v0 = (j0 >= 0 && j0 < nv) ? (part[jj0] + s_even[n]) : -INFINITY;
+                    out_row[ci0] = v0;
+                    m = fmaxf(m, v0);
                 }
                 const int ci1 = ci0 + 1;
                 if (ci1 < n_cand) {
                     const int j1 = all_blks ? ci1 : (cids[ci1 / block_size] * block_size + (ci1 % block_size));
-                    out_row[ci1] = (j1 >= 0 && j1 < nv) ? (part[jj0 + 1] + s_odd[n]) : -INFINITY;
+                    const float v1 = (j1 >= 0 && j1 < nv) ? (part[jj0 + 1] + s_odd[n]) : -INFINITY;
+                    out_row[ci1] = v1;
+                    m = fmaxf(m, v1);
                 }
+            }
+            if (bscore) {
+                m = fmaxf(m, __shfl_xor_sync(0xfu, m, 2));
+                m = fmaxf(m, __shfl_xor_sync(0xfu, m, 1));
+                if (lane == 0) {
+                    if (block_size == 32) {
+                        if (base + n_base < n_cand) {
+                            const int b = (base + n_base) >> 5;
+                            float mb = m;
+                            if (nv > 0 && ((nv - 1) >> 5) == b) mb += 1e30f;
+                            bscore[(size_t) t * n_blk + b] = mb;
+                        }
+                    } else {
+                        bmax_half[n_half] = m;
+                    }
+                }
+            }
+        }
+        if (bscore && block_size == 64) {
+            __syncthreads();
+            if (tid == 0) {
+                const int b = base >> 6;
+                float mb = fmaxf(bmax_half[0], bmax_half[1]);
+                if (nv > 0 && ((nv - 1) >> 6) == b) mb += 1e30f;
+                bscore[(size_t) t * n_blk + b] = mb;
             }
         }
         stage ^= 1;

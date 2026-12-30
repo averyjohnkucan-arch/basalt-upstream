@@ -83,16 +83,17 @@ __device__ __forceinline__ void q6_k_staged_rows(const Q6KBlock* __restrict__ w,
     }
     __syncthreads();
     const int step = n_blocks * kStagedWarps;
-    for (int row0 = block * kStagedWarps + warp; row0 < n_out; row0 += kStagedRowsPerWarp * step) {
-        Q6Words wv[kStagedRowsPerWarp][NB];
+    constexpr int kRows = (NCOLS * NB >= 40) ? 1 : kStagedRowsPerWarp;
+    for (int row0 = block * kStagedWarps + warp; row0 < n_out; row0 += kRows * step) {
+        Q6Words wv[kRows][NB];
 #pragma unroll
-        for (int r = 0; r < kStagedRowsPerWarp; ++r) {
+        for (int r = 0; r < kRows; ++r) {
             const Q6KBlock* wr = w + std::size_t(min(row0 + r * step, n_out - 1)) * NB;
 #pragma unroll
             for (int kbx = 0; kbx < NB; ++kbx) wv[r][kbx] = q6_words(wr + kbx, lane);
         }
 #pragma unroll
-        for (int r = 0; r < kStagedRowsPerWarp; ++r) {
+        for (int r = 0; r < kRows; ++r) {
             const int row = row0 + r * step;
             if (row >= n_out) break;
             float acc[NCOLS][4];

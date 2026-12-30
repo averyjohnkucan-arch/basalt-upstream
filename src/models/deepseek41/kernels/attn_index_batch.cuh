@@ -301,10 +301,12 @@ int device_sms() {
 
 template <int kTok>
 void launch_idx_score_tc(dim3 g, cudaStream_t s, const float* iq, const float* iw, const int32_t* pos, int n_tokens,
-                         const uint8_t* ik, int n_comp, int ratio, float w_scale, float* scores) {
+                         const uint8_t* ik, int n_comp, int ratio, float w_scale, float* scores, int block_size = 0,
+                         float* bscore = nullptr) {
     constexpr size_t kSmem = tc_smem_bytes<kTok>();
     static_assert(kSmem <= 49152, "MXFP4 indexer smem fits in default 48 KB dynamic shared memory");
-    idx_score_tc_kernel<kTok><<<g, kTok * 64, kSmem, s>>>(iq, iw, pos, n_tokens, ik, n_comp, ratio, w_scale, scores);
+    idx_score_tc_kernel<kTok><<<g, kTok * 64, kSmem, s>>>(iq, iw, pos, n_tokens, ik, n_comp, ratio, w_scale, scores,
+                                                          block_size, bscore);
 }
 
 void run_level2_tc(const IndexerArgs& a, const float* iq, const float* iw, const int32_t* pos, int n_tokens,
@@ -314,7 +316,7 @@ void run_level2_tc(const IndexerArgs& a, const float* iq, const float* iw, const
     const int target = std::max(kL2Blocks, (6 * device_sms()) / n_tokens);
     const dim3 g(std::max(1, std::min(n_tiles, target)), n_tokens);
     idx_score_l2_tc_kernel<<<g, kL2Threads, kL2Smem, s>>>(
-        iq, iw, pos, a.comp_ik, a.n_comp, a.ratio, a.block_size, a.cand_ids, a.cand_n, w_scale, scores);
+        iq, iw, pos, a.comp_ik, a.n_comp, a.ratio, a.block_size, a.cand_ids, a.cand_n, w_scale, scores, nullptr);
     check_launch("idx_score_l2_tc");
     topk_l2_kernel<<<n_tokens, kTopkThreads, 0, s>>>(
         scores, a.n_comp, kTopK, a.out_ids, kTopK, a.out_n, pos, a.ratio, a.block_size, a.cand_ids, a.cand_n);

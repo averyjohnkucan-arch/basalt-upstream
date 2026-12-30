@@ -261,22 +261,29 @@ void indexer_rank(const IndexerArgs& a, const float* qr, const int32_t* pos, int
         run_level2_tc(a, w.iq, w.iw, pos, n_tokens, w_scale, w.scores, s);
         return;
     }
+    const bool fuse_bmax =
+        a.format == CacheFormat::Fp8 && a.mode == IndexMode::Level1 && (a.block_size == 64 || a.block_size == 32);
+    float* fused_bscore = fuse_bmax ? w.bscore : nullptr;
     if (a.format == CacheFormat::Fp8) {
         const int n_tiles = (a.n_comp + kTcRows - 1) / kTcRows;
         const int sms = device_sms();
         if (n_tokens == 1) {
             const dim3 g(std::max(1, std::min(n_tiles, 6 * sms)), 1);
             idx_score_l2_tc_kernel<<<g, kL2Threads, kL2Smem, s>>>(
-                w.iq, w.iw, pos, a.comp_ik, a.n_comp, a.ratio, a.block_size, nullptr, nullptr, w_scale, w.scores);
+                w.iq, w.iw, pos, a.comp_ik, a.n_comp, a.ratio, a.block_size, nullptr, nullptr, w_scale, w.scores,
+                fused_bscore);
         } else if (n_tokens == 2) {
             const dim3 g(std::max(1, std::min(n_tiles, 6 * sms)), 1);
-            launch_idx_score_tc<2>(g, s, w.iq, w.iw, pos, n_tokens, a.comp_ik, a.n_comp, a.ratio, w_scale, w.scores);
+            launch_idx_score_tc<2>(g, s, w.iq, w.iw, pos, n_tokens, a.comp_ik, a.n_comp, a.ratio, w_scale, w.scores,
+                                   a.block_size, fused_bscore);
         } else if (n_tokens <= 4) {
             const dim3 g(std::max(1, std::min(n_tiles, 4 * sms)), 1);
-            launch_idx_score_tc<4>(g, s, w.iq, w.iw, pos, n_tokens, a.comp_ik, a.n_comp, a.ratio, w_scale, w.scores);
+            launch_idx_score_tc<4>(g, s, w.iq, w.iw, pos, n_tokens, a.comp_ik, a.n_comp, a.ratio, w_scale, w.scores,
+                                   a.block_size, fused_bscore);
         } else {
             const dim3 g(std::max(1, std::min(n_tiles, 2 * sms)), 1);
-            launch_idx_score_tc<8>(g, s, w.iq, w.iw, pos, n_tokens, a.comp_ik, a.n_comp, a.ratio, w_scale, w.scores);
+            launch_idx_score_tc<8>(g, s, w.iq, w.iw, pos, n_tokens, a.comp_ik, a.n_comp, a.ratio, w_scale, w.scores,
+                                   a.block_size, fused_bscore);
         }
     } else {
         if (a.mode == IndexMode::Level2)
@@ -289,8 +296,10 @@ void indexer_rank(const IndexerArgs& a, const float* qr, const int32_t* pos, int
     }
     check_launch("idx_score");
     if (a.mode == IndexMode::Level1) {
-        dim3 g((n_blk + 127) / 128, n_tokens);
-        block_max_kernel<<<g, 128, 0, s>>>(w.scores, pos, a.n_comp, a.ratio, a.block_size, w.bscore);
+        if (!fuse_bmax) {
+            dim3 g((n_blk + 127) / 128, n_tokens);
+            block_max_kernel<<<g, 128, 0, s>>>(w.scores, pos, a.n_comp, a.ratio, a.block_size, w.bscore);
+        }
         select_top(w.bscore, n_blk, std::min(a.cand_blocks, kMaxCandBlocks), a.cand_ids, kMaxCandBlocks, a.cand_n, pos, a.ratio,
                    a.block_size, w.sel, n_tokens, s);
         check_launch("cand_blocks");
@@ -391,11 +400,14 @@ void indexer_select_batch(const IndexerArgs& a, const float* qr, const float* x,
     if (a.mode == IndexMode::Level2) mark_blocks_kernel<<<n_tokens, 256, 0, s>>>(a.cand_ids, a.cand_n, n_blk, pos, a.n_comp, a.ratio,
                                                           a.block_size, w.blk_ok);
     // the fp16 cache keeps idx_score_kernel
+    const bool fuse_bmax =
+        a.format == CacheFormat::Fp8 && a.mode == IndexMode::Level1 && (a.block_size == 64 || a.block_size == 32);
     if (a.format == CacheFormat::Fp8) {
         const int n_tiles = (a.n_comp + kTcRows - 1) / kTcRows;
         const int gy = (n_tokens + kTcTok - 1) / kTcTok;
         const int gx = std::max(1, std::min(n_tiles, gy == 1 ? 2 * device_sms() : kTcScoreBlocks));
-        launch_idx_score_tc<kTcTok>(dim3(gx, gy), s, w.iq, w.iw, pos, n_tokens, a.comp_ik, a.n_comp, a.ratio, w_scale, w.scores);
+        launch_idx_score_tc<kTcTok>(dim3(gx, gy), s, w.iq, w.iw, pos, n_tokens, a.comp_ik, a.n_comp, a.ratio, w_scale,
+                                    w.scores, a.block_size, fuse_bmax ? w.bscore : nullptr);
     } else {
         dim3 grid(std::min((a.n_comp + 127) / 128, kScoreBlocks), n_tokens);
         idx_score_kernel<<<grid, 128, 0, s>>>(w.iq, w.iw, pos, a.comp_ik, a.n_comp, a.ratio,
@@ -404,8 +416,10 @@ void indexer_select_batch(const IndexerArgs& a, const float* qr, const float* x,
     }
     check_launch("idx_score");
     if (a.mode == IndexMode::Level1) {
-        dim3 g((n_blk + 127) / 128, n_tokens);
-        block_max_kernel<<<g, 128, 0, s>>>(w.scores, pos, a.n_comp, a.ratio, a.block_size, w.bscore);
+        if (!fuse_bmax) {
+            dim3 g((n_blk + 127) / 128, n_tokens);
+            block_max_kernel<<<g, 128, 0, s>>>(w.scores, pos, a.n_comp, a.ratio, a.block_size, w.bscore);
+        }
         topk_kernel<<<n_tokens, kTopkThreads, 0, s>>>(w.bscore, n_blk, std::min(a.cand_blocks, kMaxCandBlocks), a.cand_ids,
                                                       kMaxCandBlocks, a.cand_n, pos, a.ratio, a.block_size);
         check_launch("cand_blocks");
