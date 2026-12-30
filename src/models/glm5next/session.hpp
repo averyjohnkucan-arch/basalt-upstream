@@ -121,7 +121,6 @@ private:
     float* d_bias_ = nullptr;     ///< device: the request's [n_vocab] bias, added by the sampler
     float* d_resample_bias_ = nullptr;  ///< device: optional per-row [n_vocab] bias override for resample_row
     uint32_t* d_mask_ = nullptr;  ///< device: a grammar's packed allow bitmask, for one row drawn again
-    std::vector<float> host_bias_;  ///< the same bias for the greedy argmax, which never enters a kernel
     bool bias_on_ = false;
     uint64_t draws_ = 0;          ///< absolute draw index, which Philox counts from
     kernels::SamplerParams sampling_{};   ///< what the last window sampled with, which a re-draw repeats

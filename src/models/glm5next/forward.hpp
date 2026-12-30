@@ -256,7 +256,8 @@ private:
     /// copies, not the one big slot it reuses - so `memo_bytes` can say what it ended up holding.
     uint64_t memo_bytes_ = 0;
     uint64_t held_bytes_ = 0;          ///< the constructor's buffers that the footprint counts
-    std::vector<int32_t> host_bounds_; ///< {0, rows}, staged for the copy to mmq_bounds_
+    std::vector<float> embed_host_;    ///< reusable host staging for embedding rows
+    std::vector<uint8_t> embed_raw_;   ///< reusable raw block buffer for quantized embedding rows
     PromptMoe* prompt_ = nullptr;      ///< a prompt chunk's experts batched per expert; null without the MMQ path
     void* ex_scr_ = nullptr;           ///< kernels::native_expert_grouped's scratch
     float* ex_rows_ = nullptr;         ///< the experts the card computed: kMaxSumRows rows of n_embd
