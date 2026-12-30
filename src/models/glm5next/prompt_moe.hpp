@@ -25,8 +25,10 @@ class GlmModel;
 /// Experts staged together for one launch of the products, and the staged sets in flight.
 inline constexpr int kPromptStageExperts = 8;
 inline constexpr int kPromptStages = 3;
-/// Ring places one launch covers: a run of a slot's experts, the ones without rows taking an empty bound.
-inline constexpr int kPromptRingLaunch = 16;
+/// Compact cross-layer ahead pool: experts held in flight ahead of the compute stream across layer boundaries.
+inline constexpr int kAheadGroups = 4;
+inline constexpr int kAheadBlobs = kAheadGroups * kPromptStageExperts;
+inline constexpr int kAheadDesc = 16;
 
 /// The bytes between two staged experts, the same for every layer: the largest blob rounded up to whole blocks of every
 /// layer's formats and 16 bytes. The products find expert q at q times this stride counted in blocks of the matrix's
@@ -73,16 +75,24 @@ public:
     bool start_ids(const int32_t* d_ids, int32_t* h_ids, int T, std::string& err);
     bool wait_ids(std::string& err);
 
-    /// The ring a long prompt reads its experts through: two slots, each holding one layer's experts that the main card
-    /// computes, the next layer's copied while this one multiplies and the next attention runs, so the main card's
-    /// link works through the whole chunk instead of only once a layer's routing is known. `ring_bytes` is what it takes
-    /// (the session makes the room); `open_ring` allocates it, false when it cannot, and the chunks stage per launch.
+    /// Compact cross-layer ahead pool allocated on demand for prompts and released at end_prompt so decode keeps full
+    /// VRAM. `ring_bytes` reports its device footprint; `open_ring` allocates it (false if out of memory, falling back
+    /// to per-launch staging).
     uint64_t ring_bytes() const;
     bool open_ring();
     void close_ring();
-    bool ring_on() const { return ring_ != nullptr; }
-    /// A chunk of `T` tokens starts: the ring forgets the layers it held and starts copying the first routed layer's.
-    void ring_begin(int T);
+    bool ring_on() const { return ahead_pool_ != nullptr; }
+    /// Starts or ends cross-layer expert prefetching for a chunk of `T` tokens; `pump_ahead` issues ready groups
+    /// without blocking while dense or attention sublayers run.
+    void chunk_begin(int T);
+    void pump_ahead();
+    void chunk_end();
+    struct ChunkGuard {
+        PromptMoe* pm = nullptr;
+        ~ChunkGuard() {
+            if (pm) pm->chunk_end();
+        }
+    };
 
     /// out[t] = sum_k w[t][k] * expert(ids[t][k])(x[t]) over T <= cap() tokens of model layer `layer`: `x` and `w` on
     /// the device, `ids` on the host. Queued on the pass's stream.
@@ -98,10 +108,16 @@ private:
     /// Which experts of layer `il` the second card takes in a chunk of `T` tokens before its routing is known: its own,
     /// and the RAM ones its link prices lower with every expert taking an even share of the rows.
     void plan_away(int il, int T, std::vector<uint8_t>& away) const;
-    /// Queues the copies of layer `il`'s main-card experts into its ring slot, behind the slot's last reader.
-    void ring_start(int il, int T);
-    bool routed_ring(int il, int T, const float* x, const int32_t* ids, const float* w, float clamp, float* out,
-                     std::string& err);
+    size_t read_past_bytes() const;
+    int group_copy_blobs(int64_t seq) const;
+    bool can_issue_next(bool non_blocking) const;
+    bool issue_next(std::string& err);
+    bool routed_ahead(int il, int T, const float* x, const int32_t* ids, const float* w, float clamp, float* out,
+                      std::string& err);
+    bool short_file_begin(int il, const std::vector<int>& file_e, size_t first, size_t& end, std::string& err);
+    const uint8_t* short_file_take(int il, int e, size_t idx, size_t first, std::string& err);
+    void short_file_end();
+    void destroy_prefetch();
     /// The second card's share of a layer: `experts` (with rows), its rows from row `at` of rows_ on.
     bool start_peer(int il, int T, const float* x, const std::vector<int>& experts, int64_t& at, float clamp,
                     std::string& err);
@@ -150,21 +166,32 @@ private:
     int32_t* map_pin_ = nullptr;  // pinned [kMaxChunk * K]: the layer's pair -> row map
     std::vector<int32_t> start_, fill_, pairs_;   // the layer's pairs grouped by expert
     std::vector<std::vector<int32_t>> peer_tok_;  // the second card's experts' row tokens
-    // the ring
-    uint8_t* ring_ = nullptr;
-    int ring_cap_ = 0;                            // experts a slot holds
-    int ring_layer_[2] = {-1, -1};
-    bool ring_has_copy_[2] = {false, false};
-    std::vector<int32_t> ring_pos_[2];            // [slot][expert] its place in the slot, -1 not in ring_
-    std::vector<const uint8_t*> ring_ptr_[2];     // [slot][expert] device blob pointer (src.dev or ring_ slot)
-    std::vector<uint8_t> ring_away_[2];           // [slot][expert] the second card computes it
-    cudaEvent_t ring_copied_[2] = {}, ring_done_[2] = {};
-    int32_t* rb_dev_[2] = {};                     // a ring layer's launch bounds, uploaded once a layer
-    int32_t* rb_pin_[2] = {};
-    const void** rb_w_gu_dev_[2] = {};            // a ring layer's per-expert gate/up pointers (zero-copy path)
-    const void** rb_w_gu_pin_[2] = {};
-    const void** rb_w_d_dev_[2] = {};             // ... and down pointers
-    const void** rb_w_d_pin_[2] = {};
+    // compact cross-layer ahead pool and file-read prefetch state (prompt_moe_ahead.cpp)
+    struct AheadDesc {
+        uint8_t* slab = nullptr;       // non-zero-copy slab base, null in zero-copy mode
+        const void** w_gu = nullptr;   // device: per-expert gate/up pointers
+        const void** w_d = nullptr;    // device: per-expert down pointers
+        const void** w_gu_h = nullptr; // pinned: gate/up pointers as uploaded
+        const void** w_d_h = nullptr;  // pinned: down pointers as uploaded
+        cudaEvent_t copied = nullptr, done = nullptr;
+        int64_t blob_lo = 0, blob_hi = 0;
+    };
+    struct Prefetch;
+    uint8_t* ahead_pool_ = nullptr;
+    size_t ahead_slab_bytes_ = 0;
+    bool ahead_all_zero_copy_ = false;
+    bool ahead_active_ = false;
+    AheadDesc dstage_[kAheadDesc];
+    int64_t ahead_slot_owner_[kAheadBlobs] = {};
+    int64_t issued_ = 0, consumed_ = 0, ahead_blob_issued_ = 0;
+    int32_t* ab_dev_[2] = {};
+    int32_t* ab_pin_[2] = {};
+    cudaEvent_t ab_done_[2] = {};
+    cudaEvent_t short_file_copied_ = nullptr;
+    std::vector<int> ahead_layers_;
+    std::vector<int> layer_to_li_;
+    std::vector<std::vector<uint8_t>> ahead_away_;
+    Prefetch* pf_ = nullptr;
 };
 
 }  // namespace basalt::models::glm5next

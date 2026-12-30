@@ -561,11 +561,13 @@ bool GlmForward::run(int seq, const int32_t* tokens, int n_tokens, int64_t pos, 
     kda_first_pos_ = kda_first_ && n_tokens > 1 && n_tokens <= kExpertRows ? pos + 1 : -1;
     kda_end_ = pos + n_tokens;
     // The tier counts tokens for its placement bookkeeping; a window is one row per token.
+    PromptMoe::ChunkGuard chunk_guard;
     if (core::ExpertTier* tier = model_.tier()) {
         tier->begin_token(n_tokens);
         if (prompt_ && n_tokens > kExpertRows) {
             tier->settle();   // a prompt reads the places, so the copies land first
-            prompt_->ring_begin(n_tokens);
+            prompt_->chunk_begin(n_tokens);
+            chunk_guard.pm = prompt_;
         }
     }
     Scratch* s = s_;
@@ -602,6 +604,7 @@ bool GlmForward::run(int seq, const int32_t* tokens, int n_tokens, int64_t pos, 
     float* x = s->streams[0];
     float* other = s->streams[1];
     for (int il = 0, nl = geo_.n_model_layers(); il < nl; ++il) {
+        if (prompt_ && n_tokens > kExpertRows) prompt_->pump_ahead();
         // --- the attention sublayer: its own mixes first, then the collapse those mixes feed, then the expansion
         // back. Each sublayer collapses with its own hyper-connection's `pre` (the reference's attn_hc / ffn_hc), and
         // the same mix set also carries the post/comb that expand that sublayer's own branch output.
