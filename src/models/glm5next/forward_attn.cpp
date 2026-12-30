@@ -357,10 +357,16 @@ bool GlmForward::mtp_block(const float* h, const float* emb_next, int T, int64_t
 /// block can run - and for the one before the window, the hidden and the cells the pass kept last time round are
 /// enough. A position the block never ran leaves a stale row, never a wrong one that survives: the same position is
 /// computed again the moment the window that carries its next token arrives.
-bool GlmForward::mtp_rows(const int32_t* tokens, int T, int64_t pos, std::string& err) {
+bool GlmForward::mtp_rows(const int32_t* tokens, const float* embd_rows, int T, int64_t pos, std::string& err) {
     const int E = geo_.n_embd;
     Scratch* s = s_;
-    if (!embed(tokens, T, s->mtp_e, err)) return false;   // row t wants the token after position pos+t-1: tokens[t]
+    if (embd_rows) {
+        if (!ck(cudaMemcpyAsync(s->mtp_e, embd_rows, (size_t) T * (size_t) E * sizeof(float),
+                                cudaMemcpyHostToDevice, session_.stream()), "drafter embeddings", err))
+            return false;
+    } else if (!embed(tokens, T, s->mtp_e, err)) {
+        return false;   // row t wants the token after position pos+t-1: tokens[t]
+    }
     // The row before the window, as long as a kept hidden still covers that position.
     if (const int row = mtp_keep_row(pos - 1); row >= 0) {
         if (!mtp_block(mtp_prev_h_ + (size_t) row * E, s->mtp_e, 1, pos,

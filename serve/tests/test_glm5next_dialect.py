@@ -60,7 +60,8 @@ class Registry(unittest.TestCase):
         # the three eos ids of generation_config.json: the end of a reply and the two role tokens after it
         self.assertEqual(dialect.stop_texts, ("<|endoftext|>", "<|user|>", "<|observation|>"))
         self.assertEqual(dialect.reasoning_close, THINK_END)
-        self.assertEqual((dialect.image_pad, dialect.video_pad), ("<|image|>", "<|video|>"))
+        self.assertEqual((dialect.image_pad, dialect.video_pad), ("<|image|>", ""))
+        self.assertTrue(dialect.in_engine_vision)
 
 
 class Parser(unittest.TestCase):

@@ -542,10 +542,12 @@ bool GlmForward::restored(int64_t pos, const uint8_t* head, std::string& err) {
     return true;
 }
 
-bool GlmForward::run(int seq, const int32_t* tokens, int n_tokens, int64_t pos, std::string& err, int logit_rows) {
+bool GlmForward::run(int seq, const int32_t* tokens, int n_tokens, int64_t pos, std::string& err, int logit_rows,
+                     const float* embd_rows) {
     logit_rows_ = 1;
     if (!ok_) { err = "glm5next forward: this pack is not usable"; return false; }
     if (n_tokens <= 0) { err = "glm5next forward: an empty window"; return false; }
+    if (!tokens && !embd_rows) { err = "glm5next forward: neither tokens nor embeddings provided"; return false; }
     if (seq != 0) {
         err = "glm5next forward: the indexer's pending-window bookkeeping is kept for one sequence at a time";
         return false;
@@ -585,7 +587,13 @@ bool GlmForward::run(int seq, const int32_t* tokens, int n_tokens, int64_t pos, 
                             cudaMemcpyHostToDevice, session_.stream()), "cache lengths", err))
         return false;
 
-    if (!embed(tokens, n_tokens, s->normed, err)) return false;
+    if (embd_rows) {
+        if (!ck(cudaMemcpyAsync(s->normed, embd_rows, (size_t) n_tokens * (size_t) E * sizeof(float),
+                                cudaMemcpyHostToDevice, session_.stream()), "input embeddings", err))
+            return false;
+    } else if (!embed(tokens, n_tokens, s->normed, err)) {
+        return false;
+    }
     // The embedding seeds every stream, so the head of layer 0 (stream 0 of the row) sees the embedding itself. The
     // streams are [T][4][E], so each stream i is one strided copy of the [T][E] embedding.
     for (int i = 0; i < kHcMult; ++i) {
@@ -674,7 +682,7 @@ bool GlmForward::run(int seq, const int32_t* tokens, int n_tokens, int64_t pos, 
     }
     // The drafter's cache rows this window completes. It runs inside the window's own pass because everything it
     // reads - the collapsed hiddens, the indexer's cells, the scratch - belongs to this window.
-    if (drafts_ && !mtp_rows(tokens, n_tokens, pos, err)) return false;
+    if (drafts_ && !mtp_rows(tokens, embd_rows, n_tokens, pos, err)) return false;
     return ck(core::window_sync::host_sync(session_.stream()), "the forward pass", err);
 }
 

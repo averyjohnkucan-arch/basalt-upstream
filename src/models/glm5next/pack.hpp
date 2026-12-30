@@ -67,6 +67,7 @@ struct Pack {
     core::FileRange mtp_experts_range;        ///< the drafter's experts section (empty when there is no drafter)
     std::vector<ExpertLayer> mtp_experts;     ///< the drafter's per-layer expert layout
     core::FileRange mtp_dense_range;          ///< the drafter's float-tensor pool (empty when there is no drafter)
+    core::FileRange vision;                   ///< the glm5v vision projector section (empty when absent)
     /// The drafter's pool tensors, by name, read from `mtp/dense.index`. The pack's tensor table lists only the
     /// drafter's quantized tensors, whose bytes come from the `gguf` section like every other one, so its norms, its
     /// router gate and its index projection are named nowhere else. `shape` is the index's own [ne0, ne1]: the pool

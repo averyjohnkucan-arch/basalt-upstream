@@ -17,11 +17,15 @@
 #include "basalt/core/gpu_mem_info.hpp"         // gpu_mem_info, the card room a window is sized from
 #include "basalt/core/conversation_cache.hpp"   // ConversationKv, what a parked conversation keeps by position
 #include "basalt/core/checkpoint_regions.hpp"   // RunningState
+#include "basalt/core/on_device.hpp"
 #include "basalt/kernels/sampler.hpp"
+#include "basalt/vision/preprocess.hpp"
 #include "models/glm5next/forward.hpp"
 #include "models/glm5next/model.hpp"
 #include "models/glm5next/prefill_plan.hpp"
 #include "models/glm5next/prompt_moe.hpp"
+#include "models/glm5next/vision.hpp"
+#include "models/glm5next/vision_encoder.hpp"
 
 #include <cuda_runtime.h>
 
@@ -69,6 +73,7 @@ GlmSession::GlmSession(GlmModel& model, const CacheDims& dims, uint64_t context,
 }
 
 GlmSession::~GlmSession() {
+    images_done();
     forward_.reset();   // the pass queues on this session's stream, so it goes before the stream does
     if (logits_) cudaFree(logits_);
     if (pick_) cudaFree(pick_);
@@ -661,6 +666,103 @@ model::Result GlmSession::prefill_chunk(const model::PrefillRequest& r) {
         if (r.progress) r.progress(done + piece);
         // The read ends here and cannot be continued, which is all `stop` asks of a model that finishes a window.
         if (r.stop && r.stop()) return {model::Status::Ok, ""};
+    }
+    return {model::Status::Ok, ""};
+}
+
+model::Result GlmSession::encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
+                                       model::ImageGrid& grid) {
+    const core::OnDevice on(device_);
+    VisionEncoder& enc = model_.encoder();
+    if (!enc.staged()) return {model::Status::NotImplemented, "glm5next: started without --vision"};
+    vision::Image img;
+    std::vector<uint8_t> alpha;
+    ImagePlan plan;
+    std::string err;
+    if (!vision::decode_image(data, bytes, img, err, vision::kMaxImagePixels, &alpha))
+        return {model::Status::Error, "glm5next: " + err};
+    vision::over_white(img, alpha);
+    if (!enc.plan_for(img.w, img.h, plan, err)) return {model::Status::Error, "glm5next: " + err};
+    core::ExpertTier* tier = model_.tier();
+    bool lent_all = false;
+    for (int step = 0; enc.needs_region(plan); ++step) {
+        if (enc.reserve(plan, err)) break;
+        if (step == 0 && forward_) {
+            if (forward_->prompt_moe()) forward_->prompt_moe()->close_ring();
+            forward_->release_wide_window();
+            (void) cudaStreamSynchronize(stream_);
+            if (enc.reserve(plan, err)) break;
+        }
+        if (!tier || lent_all || step >= 3) {
+            images_done();
+            return {model::Status::Error, "glm5next: " + err};
+        }
+        (void) cudaStreamSynchronize(stream_);
+        if (step == 0) {
+            tier->shrink();
+        } else if (step == 1 && tier->partial_lend()) {
+            if (!tier->lend(enc.region_bytes(plan))) {
+                tier->lend_all();
+                lent_all = true;
+            }
+            vis_lent_ = true;
+        } else {
+            tier->lend_all();
+            lent_all = true;
+            vis_lent_ = true;
+        }
+        vis_shrunk_ = true;
+    }
+    if (!enc.encode(img, plan, rows, n_rows, grid, err)) {
+        images_done();
+        return {model::Status::Error, "glm5next: " + err};
+    }
+    if (n_rows <= 0 || rows.size() != (size_t) n_rows * (size_t) model_.geo().n_embd) {
+        images_done();
+        return {model::Status::Error, "glm5next: the projector's rows are not the model's width"};
+    }
+    return {};
+}
+
+void GlmSession::images_done() {
+    const core::OnDevice on(device_);
+    model_.encoder().release();
+    if (!vis_shrunk_) return;
+    core::ExpertTier* tier = model_.tier();
+    if (tier) {
+        std::string e;
+        if (vis_lent_ && !tier->reclaim(e, /*restore=*/true))
+            basalt::log::warn("basalt glm5next session", "the expert tier stays small: %s", e.c_str());
+        tier->grow();
+    }
+    vis_lent_ = vis_shrunk_ = false;
+}
+
+model::Result GlmSession::prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid,
+                                             const model::PrefillCallbacks& callbacks) {
+    if (pos < 0 || n_rows <= 0 || rows == nullptr) return {model::Status::Refused, "glm5next: invalid image embeddings"};
+    std::string err;
+    GlmForward* f = forward(err);
+    if (!f) return {model::Status::Error, err};
+    open_ring(f, n_rows);
+    const int cap = window_cap();
+    if (cap <= 0)
+        return {model::Status::Refused,
+                "glm5next: the free device memory does not carry even one prompt token's window; the glm5next session "
+                "log says what the card has left and what the pass needs of it"};
+    if (pos == 0) {
+        caches_.reset(0, stream_);
+        if (core::ExpertTier* t = model_.tier()) t->forget_use();
+    }
+    const int E = model_.geo().n_embd;
+    for (int done = 0; done < n_rows; done += cap) {
+        const int piece = std::min(cap, n_rows - done);
+        cells_valid_ = std::min(cells_valid_, pos + done);
+        if (!f->run(0, nullptr, piece, pos + done, err, 1, rows + (size_t) done * (size_t) E))
+            return {model::Status::Error, err};
+        cells_valid_ = pos + done + piece;
+        if (callbacks.progress) callbacks.progress(done + piece);
+        if (callbacks.stop && callbacks.stop()) return {model::Status::Ok, ""};
     }
     return {model::Status::Ok, ""};
 }

@@ -298,8 +298,8 @@ class Glm5Next(Dialect):
     call_newlines = 1                             # one newline between the answer and the first call, none inside
     image_pad = "<|image|>"                       # the pad the template's emit_image() writes, between its own pair
     image_start = "<|begin_of_image|>"
-    video_pad = "<|video|>"
-    video_marker = "<|begin_of_video|><|video|><|end_of_video|>"   # the template's emit_video()
+    in_engine_vision = True                       # glm5v encoder lives in the engine (--vision dynamic, 2-layer streamed)
+    # No video encoder yet: keep video_pad empty so serve advertises image-only and refuses video requests cleanly.
     # chat_template.jinja: tools and several calls per turn, a leading system turn, and a `reasoning_effort` of only
     # `low` and `high` (anything else is the template's own `max`), which it states in its first line itself. Its
     # `clear_thinking` is the switch for the thinking of turns before the last user one. There is no thinking switch:
@@ -330,10 +330,6 @@ class Glm5Next(Dialect):
 
     def literal_tags(self, controls):
         return frontend.literal_tags(controls)
-
-    def video_text(self, times, rows):
-        # the template's emit_video() writes one group's marker; each group keeps its own time ahead of it
-        return "".join(f"<{t:.1f} seconds>{self.video_marker}" for t in times)
 
     def forced_opening(self, name):
         # The first argument or the end of a parameterless call follows the name.

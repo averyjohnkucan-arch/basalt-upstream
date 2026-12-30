@@ -50,6 +50,14 @@ public:
     /// A chunk of a prompt. A read longer than the free device memory carries is run as several windows, the caches
     /// holding everything the next one needs; `rows_after` and `more` therefore ask for nothing here.
     model::Result prefill_chunk(const model::PrefillRequest& r) override;
+    /// Encodes a still image through the staged glm5v GPU encoder (borrowing expert-tier VRAM on demand).
+    model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
+                               model::ImageGrid& grid) override;
+    /// Releases the temporary vision device arena and restores any expert-tier copies borrowed for encoding.
+    void images_done() override;
+    /// Feeds precomputed vision embeddings `[n_rows][n_embd]` directly through the text backbone at `pos`.
+    model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid grid,
+                                     const model::PrefillCallbacks& callbacks) override;
     /// The request's per-token biases, added to the logits before the pick. The engine calls this on every request,
     /// with null when the request carries none, so the inherited refusal would stop every chat at its first token.
     model::Result set_logit_bias(const float* bias) override;
@@ -131,6 +139,8 @@ private:
     float draft_conf_ = 0.f;  ///< ... and its probability under the drafter's head
     bool draft_ready_ = false;
     bool lent_ = false;       ///< a window made the expert tier give up card copies, which end_prompt takes back
+    bool vis_shrunk_ = false; ///< image encoding shrunk the expert tier's extra copies
+    bool vis_lent_ = false;   ///< image encoding borrowed card copies from the expert tier
 };
 
 /// Factory mirroring ds41's `make_session_impl`: builds one ready session, or null with `err` set.

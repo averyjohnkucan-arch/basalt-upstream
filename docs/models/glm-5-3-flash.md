@@ -10,7 +10,7 @@ the others: [models](index.md).
 No published pack. Packs are converted from Unsloth's GGUFs with
 
 ```sh
-python3 tools/convert/convert.py --gguf GLM-5.3-Flash-UD-IQ1_S-00001-of-0000N.gguf --out GLM5.3-Flash-UD-IQ1_S.basalt
+python3 tools/convert/convert.py --gguf GLM-5.3-Flash-UD-IQ1_S-00001-of-0000N.gguf --mmproj mmproj-BF16.gguf --out GLM5.3-Flash-UD-IQ1_S.basalt
 ```
 
 (the shards after the first are found by name, the architecture is read from the GGUF, and the next-n block is
@@ -309,8 +309,16 @@ A layer's projections of one input share one q8_1 quantization, and every reader
 quantizes its own input into the same block; a product in between would hand the next reader another activation's
 blocks.
 
+## Images
+
+Packs converted with `--mmproj` (`glm5v` projector) take images under `--vision dynamic` (`basalt serve` starts with
+vision off). The 24-layer ViT and patch merger stay in page-locked host RAM with zero VRAM at rest; while an image is
+encoded, the encoder opens a temporary arena holding the global weights, two streamed ViT layer slots (copying layer
+`l + 2` while layer `l` computes), and tiled FlashAttention scratch, borrowing from the expert tier if needed and
+returning it on `images_done`.
+
 ## Not measured
 
-The model has no `gpu-mode split`, idle sleep, `--kv`, pictures or prompt skip. `--logprobs` with
+The model has no `gpu-mode split`, idle sleep, `--kv`, video or prompt skip. `--logprobs` with
 `K` is refused: the session reads a window's rows for the perplexity gate (`copy_logits`) but does not
 implement `row_logprobs`, so a request asking for `K` gets "this model keeps no logits".

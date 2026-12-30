@@ -56,8 +56,10 @@ public:
 
     /// The model over `n_tokens` tokens at positions `pos .. pos + n_tokens - 1` of sequence `seq`. `logit_rows` is how
     /// many of the window's last rows get logits: 1, the pick after the window, is what a plain decode asks for; more is
-    /// what a drafted window needs, one pick per row.
-    bool run(int seq, const int32_t* tokens, int n_tokens, int64_t pos, std::string& err, int logit_rows = 1);
+    /// what a drafted window needs, one pick per row. When `embd_rows` is non-null, it supplies `[n_tokens][n_embd]`
+    /// FP32 host embeddings directly (e.g. encoded vision rows) in place of token lookup.
+    bool run(int seq, const int32_t* tokens, int n_tokens, int64_t pos, std::string& err, int logit_rows = 1,
+             const float* embd_rows = nullptr);
 
     /// The session's device logits into host `out` (n_vocab floats).
     bool copy_logits(float* out, std::string& err);
@@ -171,7 +173,7 @@ private:
                    std::string& err);
     /// The drafter's cache rows a window completes: every position whose next token the window carries, plus the one
     /// the pass kept from the window before. Without these the block's attention would read cache it never wrote.
-    bool mtp_rows(const int32_t* tokens, int T, int64_t pos, std::string& err);
+    bool mtp_rows(const int32_t* tokens, const float* embd_rows, int T, int64_t pos, std::string& err);
     /// The block's index, and whether the pack, the card and the tier all let this pass run it.
     int mtp_layer() const { return geo_.n_layers - geo_.nextn; }
     bool drafts_ = false;
