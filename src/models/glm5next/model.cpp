@@ -413,8 +413,10 @@ bool GlmModel::ensure_tier(core::LoadPlan& reads, std::string& err) {
     // enough is refused outright. `beside_homes` is the floor kept while homes and their copies sit together, which is
     // what a first or short request runs its window against; the caches are out of it because they are already
     // allocated by then. deepseek41's ops_kernels.cpp prices the same two arrangements for its caches and staged groups.
-    r.homes = caches + prefillp::window_bytes(g, (uint64_t) ctx, window_full) + prefillp::kMargin + kModuleRoom;
-    r.beside_homes = prefillp::window_bytes(g, (uint64_t) ctx, window_short) + prefillp::kMargin;
+    r.homes = caches + prefillp::window_bytes(g, (uint64_t) ctx, window_full) +
+              4ull * prefillp::idx_score_units(g, (uint64_t) ctx, window_full) + prefillp::kMargin + kModuleRoom;
+    r.beside_homes = prefillp::window_bytes(g, (uint64_t) ctx, window_short) +
+                     4ull * prefillp::idx_score_units(g, (uint64_t) ctx, window_short) + prefillp::kMargin;
     r.modules = kModuleRoom;
     if (!tier_->open(r, h_rows_, reads, err)) {
         tier_.reset();

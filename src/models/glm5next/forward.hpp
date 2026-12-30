@@ -230,7 +230,6 @@ private:
     void* dq8_ = nullptr;              ///< a packed dense projection's activations: one q8_1 row per window token
     void* hq8_ = nullptr;              ///< the same for a per-head product: one row a head, one column
     uint64_t hq8_bytes_ = 0;
-    int pool_table_n_ = -1;            ///< the pool count `pool_idxs_` was built for, and its row stride
     int64_t tail_pos_ = -1;            ///< the position and width the tail cell table was built for
     int tail_T_ = -1;
     int kqmax_ = 0;                    ///< the widest input the pack's packed dense weights multiply over

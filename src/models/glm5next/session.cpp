@@ -101,28 +101,31 @@ uint64_t mla_scratch_units(const Geometry& g, uint64_t context) {
     return mla_sparse_workspace_floats(1, g.n_head, cell_expand_n_sel(g.kpool, n_top, true));
 }
 
-/// The scratch a window of `tokens` takes beside window_units: the sparse attention's workspace for the rows one read
-/// covers, and the KDA runs' rows. Both stop growing at their run's length.
+/// The scratch a window of `tokens` takes beside window_units: the sparse attention's workspace, the DSA indexer's
+/// chunked score buffer, and the KDA runs' rows. All three stop growing at their run's length.
 uint64_t fixed_units(const Geometry& g, uint64_t context, int tokens) {
-    return mla_scratch_units(g, context) * (uint64_t) std::min(tokens, prefillp::kMlaRows) + prefillp::kda_units(g, tokens);
-}
-
-/// The longest window `avail` bytes carry, those included: a window past both runs pays them in full, a shorter one
-/// is sized as though they grew with it, which over-books it.
-int fit_window(const Geometry& g, uint64_t context, uint64_t avail) {
-    const int run = std::max(prefillp::kMlaRows, prefillp::kKdaRows);
-    const uint64_t full = 4ull * fixed_units(g, context, run);
-    if (avail > full) {
-        const int cap = prefillp::max_chunk(g, context, avail - full);
-        if (cap >= run) return cap;
-    }
-    const uint64_t per_token = (fixed_units(g, context, run) + (uint64_t) run - 1) / (uint64_t) run;
-    return prefillp::max_chunk(g, context, avail, per_token);
+    return mla_scratch_units(g, context) * (uint64_t) std::min(tokens, prefillp::kMlaRows) +
+           prefillp::idx_score_units(g, context, tokens) + prefillp::kda_units(g, tokens);
 }
 
 /// The bytes a window of `tokens` takes, those included.
 uint64_t window_cost(const Geometry& g, uint64_t context, int tokens) {
     return prefillp::window_bytes(g, context, tokens) + 4ull * fixed_units(g, context, tokens);
+}
+
+/// The longest window `avail` bytes carry, leaving `kMargin` behind: exact over the piecewise knees of fixed_units.
+int fit_window(const Geometry& g, uint64_t context, uint64_t avail) {
+    if (avail <= prefillp::kMargin || g.n_embd <= 0 || g.n_head <= 0) return 0;
+    const uint64_t budget = avail - prefillp::kMargin;
+    const int hi_max = (int) std::min<uint64_t>((uint64_t) prefillp::kMaxChunk, context);
+    if (hi_max <= 0 || window_cost(g, context, 1) > budget) return 0;
+    int lo = 1, hi = hi_max;
+    while (lo < hi) {
+        const int mid = lo + (hi - lo + 1) / 2;
+        if (window_cost(g, context, mid) <= budget) lo = mid;
+        else hi = mid - 1;
+    }
+    return lo;
 }
 }  // namespace
 

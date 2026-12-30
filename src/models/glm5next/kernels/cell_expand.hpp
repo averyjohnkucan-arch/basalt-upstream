@@ -3,7 +3,8 @@
 //
 // For token t, the top pools (from idx_select, -1 where the token has fewer visible pools than slots) each expand to
 // their kpool member cells, then the incomplete tail (kpool - 1 recent cells) is appended. A pool's member cells come
-// from pool_idxs (laid out [kpool][n_pool], pool-major: member s of pool p is pool_idxs[s*n_pool + p]); a member that
+// from pool_idxs (laid out [kpool][n_pool], pool-major: member s of pool p is pool_idxs[s*n_pool + p]), or pool * kpool
+// + s directly when pool_idxs is null (contiguous latent layout); a member that
 // the cache padded, a pool slot past the token's visible count, or a missing tail cell carries `sentinel` and becomes a
 // -1 (masked) slot. A tail cell whose pool is among the token's selected pools is masked too: that pool already
 // contributed the cell, and a second copy would double its weight in the softmax. The order of the slots is

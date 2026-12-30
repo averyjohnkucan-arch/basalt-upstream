@@ -197,24 +197,22 @@ bool GlmForward::dsa_cells(int layer, int idx_layer, int T, int64_t pos, int& n_
     if (n_pool > 0) {
         n_top = std::max(1, std::min(n_pool, geo_.idx_top_k / KP));
         const float w_scale = 1.0f / std::sqrt((float) (IDD * geo_.idx_heads));
-        idx_score(s->iq, s->iw, pooled, s->pos_i32, s->scores, T, n_pool, geo_.idx_heads, IDD, KP, w_scale, kv_fmt,
-                  session_.stream());
-        idx_select(s->scores, s->sel_pools, s->out_n, T, n_pool, n_top, session_.stream());
-        // A pool's member cells are `pool * kpool + slot`, which is how the latent cache is laid out, so the member
-        // table is the identity over the pools that exist: the same table for every sparse layer of the window, and it
-        // only grows when a pool completes.
-        if (pool_table_n_ != n_pool) {
-            std::vector<int32_t> host((size_t) KP * n_pool);
-            for (int p = 0; p < n_pool; ++p)
-                for (int sl = 0; sl < KP; ++sl) host[(size_t) sl * n_pool + p] = (int32_t) ((int64_t) p * KP + sl);
-            if (!ck(cudaMemcpyAsync(s->pool_idxs, host.data(), host.size() * sizeof(int32_t), cudaMemcpyHostToDevice,
-                                    session_.stream()), "pool members", err)) return false;
-            pool_table_n_ = n_pool;
+        // kIdxRows rows per pass: each row's score and top-K selection are independent, so the score scratch caps at
+        // kIdxRows * n_pool floats regardless of chunk width.
+        for (int t0 = 0; t0 < T; t0 += prefillp::kIdxRows) {
+            const int nt = std::min(prefillp::kIdxRows, T - t0);
+            idx_score(s->iq + (size_t) t0 * geo_.idx_heads * IDD,
+                      s->iw + (size_t) t0 * geo_.idx_heads,
+                      pooled, s->pos_i32 + t0, s->scores, nt, n_pool, geo_.idx_heads, IDD, KP, w_scale, kv_fmt,
+                      session_.stream());
+            idx_select(s->scores, s->sel_pools + (size_t) t0 * n_top, s->out_n + t0, nt, n_pool, n_top,
+                       session_.stream());
         }
     }
     // With no pool complete yet (the first tokens of a sequence) n_top is 0 and only the tail is attended, which is
-    // what keeps the very first token's attention defined.
-    cell_expand(s->sel_pools, s->pool_idxs, s->tail_idxs, kNoCell, s->ids, T, n_pool, KP, n_top, true,
+    // what keeps the very first token's attention defined. The latent cache is contiguous (pool * kpool + slot), so
+    // cell_expand computes member cells directly without a pool_idxs table.
+    cell_expand(s->sel_pools, nullptr, s->tail_idxs, kNoCell, s->ids, T, n_pool, KP, n_top, true,
                 session_.stream());
     n_sel = cell_expand_n_sel(KP, n_top, true);
     return true;

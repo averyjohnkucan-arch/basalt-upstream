@@ -68,15 +68,15 @@ int main() {
         const uint64_t c1 = 65536, c2 = 262144;
         const int T = 8192;
         const uint64_t dp = (c2 - c1) / (uint64_t) g.kpool;
-        const uint64_t expected_delta = dp * ((uint64_t) T + (uint64_t) g.kpool);
-        const uint64_t got_delta = prefillp::window_units(g, c2, T) - prefillp::window_units(g, c1, T);
-        check(got_delta == expected_delta, "window_units counts indexer scores (T * n_pool) once");
-        const uint64_t slope_delta = (prefillp::window_units(g, c2, 1) - prefillp::window_units(g, c2, 0)) -
-                                     (prefillp::window_units(g, c1, 1) - prefillp::window_units(g, c1, 0));
-        check(slope_delta == dp, "max_chunk per-token context slope is n_pool (not 2 * n_pool)");
-        const int chunk_256k = prefillp::max_chunk(g, c2, 2ull << 30);
-        check(chunk_256k > 0 && prefillp::window_bytes(g, c2, chunk_256k) + prefillp::kMargin <= (2ull << 30),
-              "max_chunk stays within the free-memory budget at 256K context");
+        check(prefillp::window_units(g, c2, T) == prefillp::window_units(g, c1, T),
+              "linear window_units has zero per-token context slope");
+        const uint64_t idx_delta = prefillp::idx_score_units(g, c2, T) - prefillp::idx_score_units(g, c1, T);
+        check(idx_delta == dp * (uint64_t) prefillp::kIdxRows,
+              "idx_score_units caps score rows at kIdxRows * n_pool");
+        const uint64_t score_b = 4ull * prefillp::idx_score_units(g, c2, prefillp::kIdxRows);
+        const int chunk_256k = prefillp::max_chunk(g, c2, (2ull << 30) - score_b);
+        check(chunk_256k > 0 && prefillp::window_bytes(g, c2, chunk_256k) + score_b + prefillp::kMargin <= (2ull << 30),
+              "max_chunk plus capped score scratch stays within the free-memory budget at 256K context");
     }
 
     const std::string path = fixture();

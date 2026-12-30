@@ -159,7 +159,57 @@ void run_overlap_case(const char* name, const std::vector<int32_t>& top, const s
     for (int32_t v : ids) std::printf(" %d", v);
     std::printf("  %s\n", same ? "ok" : "MISMATCH");
     check(same, name);
+
+    // Null pool_idxs computes pool * kpool + s directly and must match the identity table bitwise.
+    std::vector<int32_t> ids_null((size_t) n_sel, -7);
+    cudaMemset(d_out, 0x5a, ids.size() * 4);
+    basalt::models::glm5next::cell_expand(d_tp, nullptr, d_ti, sentinel, d_out, n_tokens, n_pool, kpool, n_top_pool, true, 0);
+    check(cudaGetLastError() == cudaSuccess, "cell_expand launches (null pool_idxs)");
+    check(cudaDeviceSynchronize() == cudaSuccess, "cell_expand runs (null pool_idxs)");
+    cudaMemcpy(ids_null.data(), d_out, ids_null.size() * 4, cudaMemcpyDeviceToHost);
+    check(ids_null == want, "null pool_idxs matches identity pool table bitwise");
+
     cudaFree(d_tp); cudaFree(d_pi); cudaFree(d_ti); cudaFree(d_out);
+}
+
+void run_identity_null_case(const char* name, int n_tokens, int n_pool, int kpool, int n_top_pool, bool use_tail,
+                            Lcg& rng) {
+    const int n_cells = n_pool * kpool;
+    const int sentinel = n_cells;
+    const int n_sel = basalt::models::glm5next::cell_expand_n_sel(kpool, n_top_pool, use_tail);
+    std::vector<int32_t> top_pools((size_t) n_tokens * n_top_pool, -1);
+    std::vector<int32_t> pool_idxs((size_t) kpool * n_pool);
+    std::vector<int32_t> tail_idxs((size_t) (kpool - 1) * n_tokens);
+    for (int p = 0; p < n_pool; ++p)
+        for (int s = 0; s < kpool; ++s) pool_idxs[(size_t) s * n_pool + p] = (int32_t) (p * kpool + s);
+    for (auto& v : tail_idxs) v = (n_cells == 0 || (rng.next() % 5) == 0) ? sentinel : (int) (rng.next() % n_cells);
+    for (int t = 0; t < n_tokens; ++t) {
+        const int nv = 1 + (int) (rng.next() % (n_top_pool + 1));
+        for (int p = 0; p < n_top_pool; ++p)
+            top_pools[(size_t) t * n_top_pool + p] = (n_pool > 0 && p < nv) ? (int) (rng.next() % n_pool) : -1;
+    }
+    int32_t* d_tp = (int32_t*) d_alloc(std::max<size_t>(1, top_pools.size()) * 4);
+    int32_t* d_pi = (int32_t*) d_alloc(std::max<size_t>(1, pool_idxs.size()) * 4);
+    int32_t* d_ti = (int32_t*) d_alloc(std::max<size_t>(1, tail_idxs.size()) * 4);
+    int32_t* d_ref = (int32_t*) d_alloc(std::max<size_t>(1, (size_t) n_tokens * n_sel) * 4);
+    int32_t* d_null = (int32_t*) d_alloc(std::max<size_t>(1, (size_t) n_tokens * n_sel) * 4);
+    if (!top_pools.empty()) cudaMemcpy(d_tp, top_pools.data(), top_pools.size() * 4, cudaMemcpyHostToDevice);
+    if (!pool_idxs.empty()) cudaMemcpy(d_pi, pool_idxs.data(), pool_idxs.size() * 4, cudaMemcpyHostToDevice);
+    if (!tail_idxs.empty()) cudaMemcpy(d_ti, tail_idxs.data(), tail_idxs.size() * 4, cudaMemcpyHostToDevice);
+    cudaMemset(d_ref, 0x5a, (size_t) n_tokens * n_sel * 4);
+    cudaMemset(d_null, 0x5a, (size_t) n_tokens * n_sel * 4);
+
+    basalt::models::glm5next::cell_expand(d_tp, d_pi, d_ti, sentinel, d_ref, n_tokens, n_pool, kpool, n_top_pool,
+                                          use_tail, 0);
+    basalt::models::glm5next::cell_expand(d_tp, nullptr, d_ti, sentinel, d_null, n_tokens, n_pool, kpool, n_top_pool,
+                                          use_tail, 0);
+    check(cudaGetLastError() == cudaSuccess, "cell_expand launches (identity null)");
+    check(cudaDeviceSynchronize() == cudaSuccess, "cell_expand runs (identity null)");
+    std::vector<int32_t> h_ref((size_t) n_tokens * n_sel), h_null((size_t) n_tokens * n_sel);
+    cudaMemcpy(h_ref.data(), d_ref, h_ref.size() * 4, cudaMemcpyDeviceToHost);
+    cudaMemcpy(h_null.data(), d_null, h_null.size() * 4, cudaMemcpyDeviceToHost);
+    check(h_ref == h_null, name);
+    cudaFree(d_tp); cudaFree(d_pi); cudaFree(d_ti); cudaFree(d_ref); cudaFree(d_null);
 }
 
 int main() {
@@ -185,6 +235,11 @@ int main() {
     run_overlap_case("own-pool-selected", {0, 1}, {7, 6, 5}, {0, 1, 2, 3, 4, 5, 6, 7, -1, -1, -1});
     run_overlap_case("own-pool-unselected", {0}, {7, 6, 5}, {0, 1, 2, 3, 7, 6, 5});
     run_overlap_case("tail-in-selected-pool", {1}, {7, 6, 5}, {4, 5, 6, 7, -1, -1, -1});
+
+    run_identity_null_case("null-k4-tail", 5, 40, 4, 12, true, rng);
+    run_identity_null_case("null-k4-notail", 4, 40, 4, 16, false, rng);
+    run_identity_null_case("null-k3-tail", 4, 30, 3, 9, true, rng);
+    run_identity_null_case("null-k2-nopool-tail", 3, 0, 2, 0, true, rng);
 
     if (g_failures != 0) { std::printf("CELL_EXPAND PARITY: %d FAILURES\n", g_failures); return 1; }
     std::printf("CELL_EXPAND PARITY: ok\n");
