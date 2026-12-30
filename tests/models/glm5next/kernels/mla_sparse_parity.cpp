@@ -133,6 +133,41 @@ void run_case(const char* name, int n_tokens, int n_head, int n_sel, int n_cells
     }
     std::printf("%-14s one token alone against its window row: max_abs %.2e\n", name, alone);
     check(alone < 1e-6, "a token attended alone matches its row in the window");
+
+    // Block-scaled FP8 round-trip: mla_store_latent -> mla_sparse(..., KvFormat::Fp8)
+    {
+        using basalt::models::glm5next::KvFormat;
+        const size_t rb = basalt::models::glm5next::mla_row_bytes(512, KvFormat::Fp8);
+        uint8_t* d_lat_fp8 = (uint8_t*) d_alloc((size_t) n_cells_max * rb);
+        basalt::models::glm5next::mla_store_latent(d_lat, d_lat_fp8, 0, n_cells_max, 512, KvFormat::Fp8, 0);
+        basalt::models::glm5next::mla_sparse(d_q, d_lat_fp8, d_ids, d_cl, d_out, scale, n_tokens, n_head, n_sel, d_ws,
+                                             KvFormat::Fp8, 0);
+        check(cudaGetLastError() == cudaSuccess, "mla_sparse fp8 launches");
+        check(cudaDeviceSynchronize() == cudaSuccess, "mla_sparse fp8 runs");
+        std::vector<float> gpu_fp8(gpu.size());
+        cudaMemcpy(gpu_fp8.data(), d_out, gpu_fp8.size() * 4, cudaMemcpyDeviceToHost);
+        double se8 = 0.0;
+        for (size_t i = 0; i < gpu_fp8.size(); ++i) {
+            const double d = (double) gpu_fp8[i] - (double) cpu[i];
+            se8 += d * d;
+        }
+        const double rms_rel8 = std::sqrt(se8 / std::max(1e-30, sr));
+        std::printf("%-14s [FP8] T=%d heads=%2d sel=%3d: rms_rel %.2e\n", name, n_tokens, n_head, n_sel, rms_rel8);
+        check(rms_rel8 < 0.025, "FP8 attention matches double reference (rms_rel < 0.025)");
+
+        double alone8 = 0.0;
+        for (int t = 0; t < n_tokens; ++t) {
+            basalt::models::glm5next::mla_sparse(d_q + (size_t) t * n_head * 512, d_lat_fp8, d_ids + (size_t) t * n_sel,
+                                                 d_cl + t, d_one, scale, 1, n_head, n_sel, d_ws, KvFormat::Fp8, 0);
+            check(cudaGetLastError() == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess, "fp8 lone token runs");
+            std::vector<float> one((size_t) n_head * 512);
+            cudaMemcpy(one.data(), d_one, one.size() * 4, cudaMemcpyDeviceToHost);
+            for (size_t i = 0; i < one.size(); ++i)
+                alone8 = std::max(alone8, std::fabs((double) one[i] - (double) gpu_fp8[(size_t) t * n_head * 512 + i]));
+        }
+        check(alone8 < 1e-6, "FP8 lone token matches its window row");
+        cudaFree(d_lat_fp8);
+    }
     cudaFree(d_one);
 
     cudaFree(d_q); cudaFree(d_lat); cudaFree(d_ids); cudaFree(d_cl); cudaFree(d_out); cudaFree(d_ws);

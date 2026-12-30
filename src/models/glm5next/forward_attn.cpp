@@ -158,7 +158,8 @@ bool GlmForward::dsa_cells(int layer, int idx_layer, int T, int64_t pos, int& n_
     const int IDD = geo_.idx_dim, KP = geo_.kpool;
     Scratch* s = s_;
     float* pend = session_.caches().idx_pending(0, idx_layer);
-    float* pooled = session_.caches().idx_pooled(0, idx_layer);
+    uint8_t* pooled = session_.caches().idx_pooled_bytes(0, idx_layer);
+    const KvFormat kv_fmt = session_.caches().kv_format();
     const int pend_slots = KP - 1;
     // the pending window's kpool-1 keys, then its kpool-1 gates: the gates start past the last key slot
     const size_t pend_rows = (size_t) pend_slots;
@@ -170,8 +171,9 @@ bool GlmForward::dsa_cells(int layer, int idx_layer, int T, int64_t pos, int& n_
     if (n_new > 0) {
         const float* ape = weight(layer, "indexer_compressor_ape.weight", err);
         if (!ape) return false;
-        kpool_compress(s->stage_k, s->stage_g, ape, pooled + (size_t) (n_pool - n_new) * IDD, n_new, KP, IDD,
-                       session_.stream());
+        kpool_compress_kv(s->stage_k, s->stage_g, ape, pooled, (int64_t) (n_pool - n_new), n_new, KP, IDD, kv_fmt,
+                          session_.stream());
+        if (!ck(cudaGetLastError(), "kpool_compress_kv", err)) return false;
     }
 
     // the tail: each token's own cell, then the cells of its own pool before it. Held on the host because the cells
@@ -195,7 +197,7 @@ bool GlmForward::dsa_cells(int layer, int idx_layer, int T, int64_t pos, int& n_
     if (n_pool > 0) {
         n_top = std::max(1, std::min(n_pool, geo_.idx_top_k / KP));
         const float w_scale = 1.0f / std::sqrt((float) (IDD * geo_.idx_heads));
-        idx_score(s->iq, s->iw, pooled, s->pos_i32, s->scores, T, n_pool, geo_.idx_heads, IDD, KP, w_scale,
+        idx_score(s->iq, s->iw, pooled, s->pos_i32, s->scores, T, n_pool, geo_.idx_heads, IDD, KP, w_scale, kv_fmt,
                   session_.stream());
         idx_select(s->scores, s->sel_pools, s->out_n, T, n_pool, n_top, session_.stream());
         // A pool's member cells are `pool * kpool + slot`, which is how the latent cache is laid out, so the member
@@ -221,7 +223,7 @@ bool GlmForward::dsa_cells(int layer, int idx_layer, int T, int64_t pos, int& n_
 /// The sparse MLA attention of one layer: the low-rank projections, this window's latents appended to the cache, the
 /// indexer's cell list, then attention over those cells with the key projection absorbed into the query and the value
 /// projection into the output.
-bool GlmForward::mla_latents(int layer, float* normed, int T, int64_t first_pos, float* latent, std::string& err) {
+bool GlmForward::mla_latents(int layer, float* normed, int T, int64_t first_pos, uint8_t* latent, std::string& err) {
     const int E = geo_.n_embd, nH = geo_.n_head, QL = geo_.q_lora, KV = geo_.kv_lora, QK = geo_.qk_dim;
     Scratch* s = s_;
     // The query latent and the compressed latent read the same input: one quantization serves both, before the query's
@@ -237,11 +239,11 @@ bool GlmForward::mla_latents(int layer, float* normed, int T, int64_t first_pos,
     kernels::rms_norm_rows(s->latent_row, weight(layer, "attn_kv_a_norm.weight", err), T, KV, geo_.rms_eps,
                            s->lat_norm, session_.stream());
     if (err.size()) return false;
-    return ck(cudaMemcpyAsync(latent + (size_t) first_pos * KV, s->lat_norm, (size_t) T * KV * sizeof(float),
-                              cudaMemcpyDeviceToDevice, session_.stream()), "latent cache", err);
+    mla_store_latent(s->lat_norm, latent, first_pos, T, KV, session_.caches().kv_format(), session_.stream());
+    return ck(cudaGetLastError(), "latent cache", err);
 }
 
-bool GlmForward::mla_read(int layer, int T, float* latent, const int32_t* ids, int n_sel, const int32_t* host_len,
+bool GlmForward::mla_read(int layer, int T, uint8_t* latent, const int32_t* ids, int n_sel, const int32_t* host_len,
                           std::string& err) {
     const int E = geo_.n_embd, nH = geo_.n_head, KV = geo_.kv_lora, QK = geo_.qk_dim, V = geo_.v_dim;
     Scratch* s = s_;
@@ -255,10 +257,11 @@ bool GlmForward::mla_read(int layer, int T, float* latent, const int32_t* ids, i
         return false;
     // kMlaRows rows a read: a row's attention is its own (its split partials are combined per row), so the rows come
     // out the same however the window is cut, and the workspace stays the size of one read
+    const KvFormat kv_fmt = session_.caches().kv_format();
     for (int t0 = 0; t0 < T; t0 += prefillp::kMlaRows) {
         const int nt = std::min(prefillp::kMlaRows, T - t0);
         mla_sparse(s->q_abs + (size_t) t0 * nH * KV, latent, ids + (size_t) t0 * n_sel, s->cache_len + t0,
-                   s->attn_h + (size_t) t0 * nH * KV, 1.0f / std::sqrt((float) QK), nt, nH, n_sel, s->mla_ws,
+                   s->attn_h + (size_t) t0 * nH * KV, 1.0f / std::sqrt((float) QK), nt, nH, n_sel, s->mla_ws, kv_fmt,
                    session_.stream());
     }
     if (!ck(cudaGetLastError(), "mla_sparse", err)) return false;
@@ -272,7 +275,7 @@ bool GlmForward::mla_read(int layer, int T, float* latent, const int32_t* ids, i
 bool GlmForward::mla_attention(int layer, int mla_layer, float* normed, int T, int64_t pos, std::string& err) {
     const int E = geo_.n_embd, QL = geo_.q_lora;
     Scratch* s = s_;
-    float* latent = session_.caches().mla_latent(0, mla_layer);
+    uint8_t* latent = session_.caches().mla_latent_bytes(0, mla_layer);
     if (!mla_latents(layer, normed, T, pos, latent, err)) return false;
 
     // the indexer: its query comes from the same normed low-rank query the attention's heads come from, its key and
@@ -337,7 +340,7 @@ bool GlmForward::mtp_block(const float* h, const float* emb_next, int T, int64_t
     if (!aw) return false;
     kernels::rms_norm_rows(s->cur, aw, T, E, geo_.rms_eps, s->normed, session_.stream());
     if (err.size()) return false;
-    float* latent = session_.caches().draft_latent(0, 0);
+    uint8_t* latent = session_.caches().draft_latent_bytes(0, 0);
     if (!mla_latents(layer, s->normed, T, first_pos, latent, err)) return false;
     if (!mla_read(layer, T, latent, ids, n_sel, host_mtp_len_.data(), err)) return false;
     kernels::add_inplace(s->cur, s->attn_out, (int64_t) T * E, session_.stream());

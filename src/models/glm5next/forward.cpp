@@ -91,8 +91,8 @@ GlmForward::GlmForward(GlmSession& session, std::string& err)
     // and only show up as an attention that looks small: kda.cu caps the KDA key head width at its kMaxDk
     // shared-memory row, idx_select.cu caps the selected pools at its kIdxTopkMax, and head_transpose.cu moves
     // float4, so a per-head width it is given must be a multiple of 4.
-    if (geo_.kda_head_dim > 256 || geo_.kda_head_dim % 4 || geo_.idx_dim % 4 || geo_.v_dim % 4 || geo_.kv_lora % 4 ||
-        geo_.idx_top_k / geo_.kpool > 2048) {
+    if (geo_.kda_head_dim > 256 || geo_.kda_head_dim % 4 || geo_.idx_dim % 4 || geo_.idx_dim > 1024 ||
+        geo_.v_dim % 4 || geo_.kv_lora % 4 || geo_.idx_top_k / geo_.kpool > 2048) {
         err = "glm5next forward: a geometry the kernels refuse - kda head_dim at most 256 and a multiple of 4, "
               "index_head_dim/value_length_mla/index_kpool-selected-pools all within the kernels' rows (top_k / "
               "kpool at most 2048)";

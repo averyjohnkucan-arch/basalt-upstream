@@ -125,6 +125,22 @@ int main() {
     check(big > small, "grows with context");
     check(big / 1024 / 1024 < 1024u * 1024, "1M-context total is a sane 64-bit byte count");
 
+    // Block-scaled FP8 and NVFP4 indexer sizing checks
+    check(mla_row_bytes(512, KvFormat::F32) == 2048, "MLA F32 row is 2048 bytes");
+    check(mla_row_bytes(512, KvFormat::Fp8) == 528, "MLA FP8 row is 528 bytes");
+    check(mla_row_bytes(512, KvFormat::Fp8Idx4) == 528, "MLA Fp8Idx4 row is 528 bytes");
+    check(idx_row_bytes(128, KvFormat::F32) == 512, "IDX F32 row is 512 bytes");
+    check(idx_row_bytes(128, KvFormat::Fp8) == 132, "IDX FP8 row is 132 bytes");
+    check(idx_row_bytes(128, KvFormat::Fp8Idx4) == 72, "IDX NVFP4 row is 72 bytes");
+    r.kpool = 4;
+    const CacheDims rd4 = cache_dims(r);
+    const uint64_t b_f32 = cache_bytes(rd4, 1048576, 1, KvFormat::F32);
+    const uint64_t b_fp8 = cache_bytes(rd4, 1048576, 1, KvFormat::Fp8);
+    const uint64_t b_idx4 = cache_bytes(rd4, 1048576, 1, KvFormat::Fp8Idx4);
+    check(b_f32 > 25ull * 1024 * 1024 * 1024 && b_f32 < 26ull * 1024 * 1024 * 1024, "1M F32 cache is ~25.5 GiB");
+    check(b_fp8 > 6ull * 1024 * 1024 * 1024 && b_fp8 < 7ull * 1024 * 1024 * 1024, "1M FP8 cache is ~6.68 GiB");
+    check(b_idx4 > 6ull * 1024 * 1024 * 1024 && b_idx4 < b_fp8, "1M Fp8Idx4 cache is ~6.52 GiB (< FP8)");
+
     if (g_failures != 0) {
         std::printf("CACHE TEST: %d FAILURES\n", g_failures);
         return 1;

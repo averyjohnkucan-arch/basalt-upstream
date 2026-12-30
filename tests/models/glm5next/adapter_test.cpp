@@ -17,6 +17,7 @@
 #include "basalt/program/glm_forms.hpp"
 #include "basalt/program/grammar/guard.hpp"
 #include "basalt/program/grammar/tool_form.hpp"
+#include "basalt/program/options.hpp"
 
 #include <cstdio>
 #include <cstring>
@@ -117,6 +118,24 @@ int main() {
     check(m.peer_ada, "an Ada card can be that peer, whose kernels -DPEER_ADA=ON builds for sm_89");
 
     test_grammar(ad);
+
+    // --kv formats: fp8 (default), fp8-idx4, f32
+    const auto kvf = ad.kv_formats();
+    check(kvf.size() == 3 && std::strcmp(kvf[0].name, "fp8") == 0 && std::strcmp(kvf[1].name, "fp8-idx4") == 0 &&
+              std::strcmp(kvf[2].name, "f32") == 0,
+          "kv_formats lists fp8 (default), fp8-idx4, f32");
+    {
+        auto o = ad.make_options();
+        check(!ad.finish_flags(*o).has_value() && o->kv == "fp8", "empty --kv defaults to fp8");
+        for (const char* v : {"fp8", "fp8-idx4", "f32"}) {
+            auto ok_opt = ad.make_options();
+            ok_opt->kv = v;
+            check(!ad.finish_flags(*ok_opt).has_value() && ok_opt->kv == v, "accepted --kv value passes");
+        }
+        auto bad_opt = ad.make_options();
+        bad_opt->kv = "int3";
+        check(ad.finish_flags(*bad_opt).value_or(0) == 2, "invalid --kv value is refused");
+    }
 
     if (g_failures) {
         std::printf("ADAPTER: %d failure(s)\n", g_failures);

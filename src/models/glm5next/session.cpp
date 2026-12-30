@@ -36,7 +36,8 @@
 
 namespace basalt::models::glm5next {
 
-GlmSession::GlmSession(GlmModel& model, const CacheDims& dims, uint64_t context, int n_seq, std::string& err)
+GlmSession::GlmSession(GlmModel& model, const CacheDims& dims, uint64_t context, int n_seq, std::string& err,
+                       KvFormat kv_fmt)
     : model_(model), device_(model.device()), dims_(dims), context_(context), n_seq_(n_seq), n_vocab_(model.desc().n_vocab) {
     // The CUDA result is named rather than interpreted: the session builds right after the tiers have committed
     // their host pins, so a failure deferred from that phase surfaces at the next checked call (#2733, #2350) and
@@ -50,7 +51,7 @@ GlmSession::GlmSession(GlmModel& model, const CacheDims& dims, uint64_t context,
               ", model device " + std::to_string(device_);
         return;
     }
-    if (!caches_.alloc(dims, context, n_seq, err)) return;
+    if (!caches_.alloc(dims, context, n_seq, err, kv_fmt)) return;
     const size_t n_logits = (size_t) n_vocab_;
     const cudaError_t e_logits = cudaMalloc(reinterpret_cast<void**>(&logits_), n_logits * sizeof(float));
     if (e_logits != cudaSuccess) {
@@ -64,8 +65,8 @@ GlmSession::GlmSession(GlmModel& model, const CacheDims& dims, uint64_t context,
               cudaGetErrorString(e_pick) + " (code " + std::to_string((int) e_pick) + ")";
         return;
     }
-    basalt::log::info("basalt glm5next session", "context=%llu n_seq=%d caches=%llu bytes", (unsigned long long) context,
-                      n_seq, (unsigned long long) caches_.bytes());
+    basalt::log::info("basalt glm5next session", "context=%llu n_seq=%d kv=%s caches=%llu bytes",
+                      (unsigned long long) context, n_seq, kv_format_name(kv_fmt), (unsigned long long) caches_.bytes());
 }
 
 GlmSession::~GlmSession() {
@@ -286,7 +287,7 @@ bool GlmSession::expert_map(int64_t& total, std::vector<uint8_t>& homes, std::ve
 }
 
 std::string GlmSession::info_words() const {
-    const std::string kv = "kv=f32";   // cache_buf.hpp: every cache is float
+    const std::string kv = std::string("kv=") + kv_format_name(caches_.kv_format());
     core::ExpertTier* const tiers[] = {model_.tier(), model_.draft_tier()};
     const std::string words = core::tier_info_words(tiers, kv);
     return words.empty() ? kv + " " + program::spill_words({}) : words;
@@ -482,7 +483,14 @@ model::Result GlmSession::running_restored(int64_t pos, const uint8_t* head) {
 }
 
 namespace {
-constexpr int kCellFormat = 2;   // fp32 rows
+int cell_format_for(KvFormat fmt) {
+    switch (fmt) {
+        case KvFormat::F32: return 2;       // fp32 rows
+        case KvFormat::Fp8: return 3;       // block-scaled FP8 MLA + FP8 indexer
+        case KvFormat::Fp8Idx4: return 4;   // block-scaled FP8 MLA + NVFP4 indexer
+    }
+    return 3;
+}
 /// The pooled rows a conversation of `positions` takes along: the store's count (a pool past the last complete one
 /// included), never more than the cache holds.
 int64_t pooled_rows_for(const CacheDims& d, uint64_t context, int64_t positions) {
@@ -494,8 +502,8 @@ int64_t pooled_rows_for(const CacheDims& d, uint64_t context, int64_t positions)
 
 size_t GlmSession::cells_bytes(int64_t positions) const {
     const CacheDims& d = caches_.dims();
-    const size_t lat = (size_t) positions * d.kv_lora * sizeof(float);
-    const size_t pool = (size_t) (positions / std::max(1, d.kpool) + 1) * d.idx_dim * sizeof(float);
+    const size_t lat = (size_t) positions * caches_.mla_row_bytes();
+    const size_t pool = (size_t) (positions / std::max(1, d.kpool) + 1) * caches_.idx_row_bytes();
     return (size_t) d.n_mla * (lat + pool) + (size_t) d.n_mla_draft * lat;
 }
 
@@ -505,7 +513,8 @@ bool GlmSession::can_copy_cells_from(const model::ModelSession& from, int64_t po
     const auto* src = dynamic_cast<const GlmSession*>(&from);
     if (!src || src == this || &src->model_ != &model_ || device_ != src->device_ || positions < 0 ||
         (uint64_t) positions > context_ || positions > src->cells_valid_ || context_ != src->context_ ||
-        n_seq_ != src->n_seq_ || caches_.context() != context_ || src->caches_.context() != context_) return false;
+        n_seq_ != src->n_seq_ || caches_.context() != context_ || src->caches_.context() != context_ ||
+        caches_.kv_format() != src->caches_.kv_format()) return false;
     const auto shape = [](const CacheDims& d) {
         return std::tie(d.n_kda, d.n_mla, d.n_idx, d.n_head, d.head_dim, d.conv,
                         d.kv_lora, d.idx_dim, d.kpool, d.n_mla_draft);
@@ -513,10 +522,10 @@ bool GlmSession::can_copy_cells_from(const model::ModelSession& from, int64_t po
     if (shape(caches_.dims()) != shape(src->caches_.dims())) return false;
     const CacheDims& d = caches_.dims();
     for (int l = 0; l < d.n_mla; ++l)
-        if (!caches_.mla_latent(0, l) || !src->caches_.mla_latent(0, l) ||
-            !caches_.idx_pooled(0, l) || !src->caches_.idx_pooled(0, l)) return false;
+        if (!caches_.mla_latent_bytes(0, l) || !src->caches_.mla_latent_bytes(0, l) ||
+            !caches_.idx_pooled_bytes(0, l) || !src->caches_.idx_pooled_bytes(0, l)) return false;
     for (int l = 0; l < d.n_mla_draft; ++l)
-        if (!caches_.draft_latent(0, l) || !src->caches_.draft_latent(0, l)) return false;
+        if (!caches_.draft_latent_bytes(0, l) || !src->caches_.draft_latent_bytes(0, l)) return false;
     return true;
 }
 
@@ -525,17 +534,18 @@ model::Result GlmSession::copy_cells_from(model::ModelSession& from, int64_t pos
         return {model::Status::Refused, "glm5next: incompatible positional cache copy"};
     auto& src = static_cast<GlmSession&>(from);
     const CacheDims& d = caches_.dims();
+    const size_t rb = caches_.mla_row_bytes(), pb = caches_.idx_row_bytes();
     core::CellCopyPlan plan;
     plan.add_stream(device_, stream_);
     plan.add_stream(device_, src.stream_);
     for (int l = 0; l < d.n_mla; ++l) {
-        plan.rows(caches_.mla_latent(0, l), src.caches_.mla_latent(0, l), (size_t) d.kv_lora * sizeof(float),
+        plan.rows(caches_.mla_latent_bytes(0, l), src.caches_.mla_latent_bytes(0, l), rb,
                   positions, 0, 0, device_, stream_, src.stream_);
-        plan.rows(caches_.idx_pooled(0, l), src.caches_.idx_pooled(0, l), (size_t) d.idx_dim * sizeof(float),
+        plan.rows(caches_.idx_pooled_bytes(0, l), src.caches_.idx_pooled_bytes(0, l), pb,
                   pooled_rows_for(d, context_, positions), 0, 0, device_, stream_, src.stream_);
     }
     for (int l = 0; l < d.n_mla_draft; ++l)
-        plan.rows(caches_.draft_latent(0, l), src.caches_.draft_latent(0, l), (size_t) d.kv_lora * sizeof(float),
+        plan.rows(caches_.draft_latent_bytes(0, l), src.caches_.draft_latent_bytes(0, l), rb,
                   positions, 0, 0, device_, stream_, src.stream_);
     std::string err;
     if (!plan.valid(err) || !plan.drain(err)) return {model::Status::Error, err};
@@ -553,16 +563,17 @@ model::Result GlmSession::save_cells(std::vector<core::ConversationKv>& kv, int6
         return {model::Status::Error, "glm5next: positions past valid cache cells"};
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "glm5next: the window before a save failed"};
     kv.clear();
-    const size_t rb = (size_t) d.kv_lora * sizeof(float), pb = (size_t) d.idx_dim * sizeof(float);
+    const size_t rb = caches_.mla_row_bytes(), pb = caches_.idx_row_bytes();
+    const int cell_fmt = cell_format_for(caches_.kv_format());
     const int64_t pools = pooled_rows_for(d, context_, positions);
-    const auto down = [&](const float* dev, core::ConversationBuffer& to, size_t bytes) {
+    const auto down = [&](const uint8_t* dev, core::ConversationBuffer& to, size_t bytes) {
         return to.visit(0, bytes, [&](uint8_t* p, size_t n, size_t at) {
-            return basalt::core::device_copy(p, (const uint8_t*) dev + at, n, cudaMemcpyDeviceToHost) == cudaSuccess;
+            return basalt::core::device_copy(p, dev + at, n, cudaMemcpyDeviceToHost) == cudaSuccess;
         });
     };
-    const auto layer = [&](const float* latent, const float* pooled) {
+    const auto layer = [&](const uint8_t* latent, const uint8_t* pooled) {
         core::ConversationKv k;
-        k.format = kCellFormat;
+        k.format = cell_fmt;
         k.page_size = 1;
         k.cells = positions;
         k.k.resize_for_overwrite((size_t) positions * rb);
@@ -584,10 +595,10 @@ model::Result GlmSession::save_cells(std::vector<core::ConversationKv>& kv, int6
         return true;
     };
     for (int l = 0; l < d.n_mla; ++l)
-        if (!layer(caches_.mla_latent(0, l), caches_.idx_pooled(0, l)))
+        if (!layer(caches_.mla_latent_bytes(0, l), caches_.idx_pooled_bytes(0, l)))
             return {model::Status::Error, "glm5next: reading a cache back failed"};
     for (int l = 0; l < d.n_mla_draft; ++l)
-        if (!layer(caches_.draft_latent(0, l), nullptr))
+        if (!layer(caches_.draft_latent_bytes(0, l), nullptr))
             return {model::Status::Error, "glm5next: reading the drafter's cache back failed"};
     return {};
 }
@@ -598,11 +609,12 @@ model::Result GlmSession::restore_cells(const std::vector<core::ConversationKv>&
     if (kv.size() != (size_t) (d.n_mla + d.n_mla_draft))
         return {model::Status::Error, "glm5next: a parked conversation has other caches"};
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "glm5next: the window before a restore failed"};
-    const size_t rb = (size_t) d.kv_lora * sizeof(float), pb = (size_t) d.idx_dim * sizeof(float);
+    const size_t rb = caches_.mla_row_bytes(), pb = caches_.idx_row_bytes();
+    const int cell_fmt = cell_format_for(caches_.kv_format());
     const int64_t pools = pooled_rows_for(d, context_, positions);
-    const auto up = [&](float* dev, const core::ConversationBuffer& from, size_t bytes) {
+    const auto up = [&](uint8_t* dev, const core::ConversationBuffer& from, size_t bytes) {
         return from.visit(0, bytes, [&](const uint8_t* p, size_t n, size_t at) {
-            return basalt::core::device_copy((uint8_t*) dev + at, p, n, cudaMemcpyHostToDevice) == cudaSuccess;
+            return basalt::core::device_copy(dev + at, p, n, cudaMemcpyHostToDevice) == cudaSuccess;
         });
     };
     cells_valid_ = 0;
@@ -610,14 +622,14 @@ model::Result GlmSession::restore_cells(const std::vector<core::ConversationKv>&
         const bool draft = (int) i >= d.n_mla;
         const core::ConversationKv& k = kv[i];
         const size_t k_bytes = (size_t) positions * rb;
-        if (k.format != kCellFormat || k.page_size != 1 || k.cells != positions || k.k.size() < k_bytes ||
+        if (k.format != cell_fmt || k.page_size != 1 || k.cells != positions || k.k.size() < k_bytes ||
             (!draft && (k.idx_dim != d.idx_dim || k.pooled_rows < std::min<int64_t>(positions / std::max(1, d.kpool), pools))))
             return {model::Status::Error, "glm5next: a parked conversation has other caches"};
-        float* latent = draft ? caches_.draft_latent(0, (int) i - d.n_mla) : caches_.mla_latent(0, (int) i);
+        uint8_t* latent = draft ? caches_.draft_latent_bytes(0, (int) i - d.n_mla) : caches_.mla_latent_bytes(0, (int) i);
         if (!up(latent, k.k, k_bytes)) return {model::Status::Error, "glm5next: writing a cache back failed"};
         if (!draft) {
             const size_t p_bytes = (size_t) std::min<int64_t>(k.pooled_rows, pools) * pb;
-            if (p_bytes > k.pooled.size() || !up(caches_.idx_pooled(0, (int) i), k.pooled, p_bytes))
+            if (p_bytes > k.pooled.size() || !up(caches_.idx_pooled_bytes(0, (int) i), k.pooled, p_bytes))
                 return {model::Status::Error, "glm5next: writing a cache back failed"};
         }
     }
@@ -706,8 +718,8 @@ void GlmSession::end_prompt() {
 }
 
 std::unique_ptr<model::ModelSession> make_session_impl(GlmModel& model, const CacheDims& dims,
-                                                       uint64_t context, int n_seq, std::string& err) {
-    auto s = std::make_unique<GlmSession>(model, dims, context, n_seq, err);
+                                                       uint64_t context, int n_seq, KvFormat kv_fmt, std::string& err) {
+    auto s = std::make_unique<GlmSession>(model, dims, context, n_seq, err, kv_fmt);
     // Any allocation failure above leaves err set and a partially built session; the caller treats non-ok err as null.
     if (!err.empty()) return nullptr;
     return s;

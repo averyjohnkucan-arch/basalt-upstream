@@ -64,7 +64,7 @@ int main() {
 
     constexpr int kPools = 5;
     struct Geom { int kpool, hd; };
-    const Geom geoms[] = {{4, 128}, {3, 96}, {8, 128}};
+    const Geom geoms[] = {{4, 128}, {3, 96}, {8, 128}, {2, 16}};
     for (const Geom& geom : geoms) {
         const int kpool = geom.kpool, hd = geom.hd;
         const size_t n_pk = (size_t) kPools * kpool * hd;
@@ -115,6 +115,22 @@ int main() {
         std::snprintf(what, sizeof what, "kpool matches the oracle within 1e-4 at kpool=%d hd=%d", kpool, hd);
         check(worst < 1e-4f, what);
         check(std::isfinite(worst), "no NaN/Inf");
+
+        // Quantized fused kpool_compress_kv (Fp8 and Fp8Idx4) launch + non-zero sanity
+        for (auto fmt : {basalt::models::glm5next::KvFormat::Fp8, basalt::models::glm5next::KvFormat::Fp8Idx4}) {
+            const size_t rb = basalt::models::glm5next::idx_row_bytes(hd, fmt);
+            uint8_t* d_q = (uint8_t*) d_alloc((size_t) kPools * rb);
+            cudaMemset(d_q, 0, (size_t) kPools * rb);
+            basalt::models::glm5next::kpool_compress_kv(d_key, d_gate, d_ape, d_q, 0, kPools, kpool, hd, fmt, 0);
+            check(cudaGetLastError() == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess,
+                  "kpool_compress_kv launches and runs");
+            std::vector<uint8_t> hq((size_t) kPools * rb);
+            cudaMemcpy(hq.data(), d_q, hq.size(), cudaMemcpyDeviceToHost);
+            bool any = false;
+            for (uint8_t b : hq) if (b != 0) { any = true; break; }
+            check(any, "kpool_compress_kv writes non-zero quantized rows");
+            cudaFree(d_q);
+        }
         cudaFree(d_key); cudaFree(d_gate); cudaFree(d_ape); cudaFree(d_out);
     }
     if (g_failures != 0) {
