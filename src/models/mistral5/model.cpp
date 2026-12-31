@@ -673,6 +673,7 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
     s.diag_tier_vram = req.diag_tier_vram;
     s.diag_tier_frozen = req.diag_tier_frozen;
     s.keep_homes = req.mmap_experts;
+    s.route_tail_skip = req.route.tail_skip;
     s.visit_reads = true;   // the doorbell's thread computes a window's misses, the lookups follow a window later (TierExperts)
     if (req.mmap_experts) {
         s.diag_tier_ram = 0;   // keep VRAM homes pinned, back all off-card experts directly from MappedFile (0 pinned RAM)

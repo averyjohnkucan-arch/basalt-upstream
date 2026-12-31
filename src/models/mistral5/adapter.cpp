@@ -4,6 +4,7 @@
 #include "basalt/kernels/window_segs.hpp"
 #include "basalt/model/flag_table.hpp"
 #include "basalt/model/flags.hpp"
+#include "basalt/model/route_flags.hpp"
 #include "basalt/program/options.hpp"
 #include "models/mistral5/meta.hpp"
 #include "models/mistral5/model.hpp"
@@ -79,8 +80,8 @@ public:
     // --kv: the sparse attention's caches, the release's FP8 rows or int8 rows of the same size
     model::KvFormats kv_formats() const override { return {{"fp8"}, {"int8"}}; }
     bool kv_resident_host() const override { return true; }
-    // --draft-vocab: the MTP head's tokens; --diag-tensor-link: the tensor pair's link
-    bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions&, int&) const override {
+    // --draft-vocab: the MTP head's tokens; --diag-tensor-link: the tensor pair's link; --route-tail-skip: lossy routing
+    bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs& args, program::CommonOptions& o, int& exit_code) const override {
         if (row.id == model::Flag::draft_vocab) {
             draft_vocab_file() = value.text;
             return true;
@@ -89,10 +90,15 @@ public:
             tensor_link_mode() = value.text;
             return true;
         }
+        if (row.id == model::Flag::route_tail_skip) {
+            model::read_route_flag(row.id, args, o.route, exit_code);
+            return true;
+        }
         return false;
     }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt mistral5")) return code;
+        if (const auto code = model::finish_route_flags(o, 10, 0.0f, "basalt mistral5")) return code;
         if (o.mmap_experts && o.gpu_mode == "tensor") {
             basalt::log::error("basalt mistral5", "--mmap-experts is not supported with --gpu-mode tensor");
             return 2;

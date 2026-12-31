@@ -320,6 +320,24 @@ int main(int argc, char** argv) {
         const program::GpuModes gm = mt->gpu_modes();
         check(gm.peer == 6 && gm.split == 0 && gm.tensor == 2,
               "mistral5 peer takes the main card and five peers, tensor takes two cards, no split");
+        check(lossy_of(*mt, {}).empty(), "mistral5 with no flag is not lossy");
+        const auto bare = lossy_of(*mt, {"--route-tail-skip"});
+        check(bare.size() == 1 && bare[0].flag == "--route-tail-skip" &&
+                  bare[0].effect == "--route-tail-skip 9 drops low-ranked missed experts",
+              "mistral5 bare --route-tail-skip defaults to 9 (k - 1)");
+        const auto eight = lossy_of(*mt, {"--route-tail-skip", "8"});
+        check(eight.size() == 1 && eight[0].effect == "--route-tail-skip 8 drops low-ranked missed experts",
+              "mistral5 --route-tail-skip 8 is accepted and marked lossy");
+        for (const char* bad : {"0", "10"}) {
+            const auto o = mt->make_options();
+            std::vector<std::string> words = {"basalt", "--route-tail-skip", bad};
+            std::vector<char*> argv;
+            for (auto& w : words) argv.push_back(w.data());
+            int i = 1;
+            const bool taken = take_flag(*mt, argv, i, *o);
+            const int code = taken ? mt->finish_flags(*o).value_or(0) : 2;
+            check(code == 2, (std::string("mistral5 refuses out-of-range --route-tail-skip ") + bad).c_str());
+        }
     }
     if (const model::ModelAdapter* k = model::find_adapter("inkling2")) {
         namespace gr = program::grammar;
