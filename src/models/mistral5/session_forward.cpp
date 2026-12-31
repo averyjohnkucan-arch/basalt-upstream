@@ -387,6 +387,10 @@ const int32_t* Session::moe_route(Work& w, const MoeWeights& mw, const float* x,
         bf16(w, mw.lat_down.w, LT, E, x, rows, w.lat, LT);
     }
     adapt(w, {{At::LatDown, w.lat}}, LT, x, rows, w.ad_zr);
+    if (ring && !w.prompt_rows(rows) && m_.tier() && m_.tier()->route_tail_skip() > 0 &&
+        rows * k <= bk::kRouteTailSkipMax)
+        bk::route_tail_skip(ids, w.rw, m_.tier()->held_tabs(mw.layer), rows * k, k, m_.tier()->route_tail_skip(),
+                            g_.n_expert, m_.tier()->route_counts(), stream_, m_.tier()->route_file_frac());
     if (ring) ex.peer_send(mw.layer, rows, w.lat, ids, stream_);   // the second card starts before the card's own experts
     if (off) ex.ring(mw.layer, rows, w.lat, stream_);
     else if (ex.off_card()) {   // the cards' alone: a second card's pairs through the doorbell, the RAM tier's left out

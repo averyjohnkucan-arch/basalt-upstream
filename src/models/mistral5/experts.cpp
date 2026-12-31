@@ -617,7 +617,9 @@ bool TierExperts::begin_window(cudaStream_t stream, std::string& err, bool draft
             std::equal(res.end() - p.n_expert, res.end(), p.seen_res.end() - p.n_expert) && ram_ok)
             return true;
     }
-    return p.ready(stream, err, /*window=*/true, /*drain_restore=*/false);
+    if (!p.ready(stream, err, /*window=*/true, /*drain_restore=*/false)) return false;
+    if (!draft && p.tier && p.tier->route_lossy()) p.tier->publish_held(stream);
+    return true;
 }
 
 bool TierExperts::launch_peers(int rows, std::string& err) {
