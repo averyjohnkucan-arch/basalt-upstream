@@ -170,7 +170,7 @@
 "                       expert no GPU holds when every entry naming it carries less than S (in RAM) or F\n"
 "                       (on disk) of its token's router weight sum and less than half its top weight.\n"
 "                       Faster, but LESS ACCURATE than the model (docs/precision/quality.md#lossy-routing-flags).\n"
-"                       S in (0, 1) or S,F in [0, 1) with one > 0; alone = 0.1,0.2.  Default off (exact)\n"
+"                       S in (0, 1) or S,F in [0, 1) with one > 0; alone = the model's own default.  Default off (exact)\n"
 "  --route-prior [LAMBDA]  MoE models that take it (docs/configuration): a decode window picks its k\n"
 "                       experts as if each one a GPU holds had LAMBDA added to its router logit; the\n"
 "                       weights stay the router's.  Faster, but LESS ACCURATE than the model\n"

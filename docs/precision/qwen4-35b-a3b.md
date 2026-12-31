@@ -326,3 +326,15 @@ basalt-bench --model Qwen4-35B-A3B-UD-IQ3_XXS.basalt --quality ref_qwen4_35b_ass
 python tools/quality_suite/score.py ref_qwen4_35b_assistant.safetensors \
   --basalt main/conv_*.txt --basalt2 head/conv_*.txt --role assistant --boot 2000
 ```
+
+### Lossy routing (`--route-tail-share`)
+
+What the flag does: [quality](quality.md#lossy-routing-flags). Bare `--route-tail-share` defaults to `0.06,0.12` on Qwen4-35B-A3B. Measured on one 24 GB card at 95 W with `Qwen4-35B-A3B-NVFP4.basalt` spilling to RAM (`--expert-cache 100 --max-context 20480 --adapt-swaps 0 --peer-adapt-swaps 0 --reproducible --pool-workers 15`), 255-token teacher-forced KLD against flag-off on the same placement and interleaved `-t conv,struct,prose -r 2` warm decode:
+
+| `--route-tail-share` | Misses dropped | KLD (255 tok) | Top-1 | PPL ratio | `struct` warm tok/s |
+|---|---:|---:|---:|---:|---:|
+| off | 0.0% | 0.00000 | 100.00% | 1.00000 | 103.3 (104.0 / 102.5) |
+| `0.04,0.08` | 0.1% | 0.01570 | 94.12% | 1.03501 | — |
+| `0.05,0.10` | 0.4% | 0.01517 | 94.51% | 1.03640 | — |
+| bare (`0.06,0.12`) | 1.2% | 0.01373 | 96.86% | 1.01910 | 106.7 (106.2 / 107.1, +3.3%) |
+| `0.07,0.14` | 2.9% | 0.01864 | 93.73% | 1.03544 | — |

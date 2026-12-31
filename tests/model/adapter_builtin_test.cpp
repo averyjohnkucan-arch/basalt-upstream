@@ -285,11 +285,11 @@ int main(int argc, char** argv) {
                   all[2].effect == "--route-tail-skip 9 drops low-ranked missed experts",
               "qwen4exp: every lossy flag, bare ones at their defaults, in the warning order");
 
-        // --route-tail-share: bare (0.1,0.2), single S, pair S,F, invalid forms, and mutual exclusion with --route-tail-skip
+        // --route-tail-share: bare (model default 0.06,0.12), single S, pair S,F, invalid forms, and mutual exclusion with --route-tail-skip
         const auto sh_bare = lossy_of(*q, {"--route-tail-share"});
         check(sh_bare.size() == 1 && sh_bare[0].flag == "--route-tail-share" &&
-                  sh_bare[0].effect == "--route-tail-share 0.1,0.2 drops low-weight missed experts",
-              "qwen4exp: bare --route-tail-share defaults to 0.1,0.2");
+                  sh_bare[0].effect == "--route-tail-share 0.06,0.12 drops low-weight missed experts",
+              "qwen4exp: bare --route-tail-share defaults to 0.06,0.12");
         const auto sh_one = lossy_of(*q, {"--route-tail-share", "0.15"});
         check(sh_one.size() == 1 && sh_one[0].effect == "--route-tail-share 0.15 drops low-weight missed experts",
               "qwen4exp: single --route-tail-share S sets both shares to S");

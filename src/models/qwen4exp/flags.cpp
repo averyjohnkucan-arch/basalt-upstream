@@ -154,7 +154,7 @@ std::optional<int> finish_flags(Options& o) {
         o.lossy.push_back({"--relaxed-drafting", effect});
     }
     const bool need_k = o.route.tail_skip != 0 || o.route.tail_share != 0.0f || o.route.file_share != 0.0f;
-    return model::finish_route_flags(o, need_k ? routed_top_k(o) : kTopK, kRoutePriorBare, "basalt");
+    return model::finish_route_flags(o, need_k ? routed_top_k(o) : kTopK, kRoutePriorBare, "basalt", 0.06f, 0.12f);
 }
 
 }  // namespace basalt::models::qwen4exp

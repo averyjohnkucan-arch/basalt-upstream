@@ -84,7 +84,8 @@ void read_route_flag(Flag flag, FlagArgs& args, RouteFlags& r, int& code) {
     }
 }
 
-std::optional<int> finish_route_flags(program::CommonOptions& o, int top_k, float prior_bare, const char* area) {
+std::optional<int> finish_route_flags(program::CommonOptions& o, int top_k, float prior_bare, const char* area,
+                                      float share_ram_bare, float share_file_bare) {
     RouteFlags& r = o.route;
     if (r.prior == RouteFlags::kPriorBare) r.prior = prior_bare;
     const bool share_on = r.tail_share != 0.0f || r.file_share != 0.0f;
@@ -109,8 +110,8 @@ std::optional<int> finish_route_flags(program::CommonOptions& o, int top_k, floa
             return 2;
         }
         if (r.tail_share == RouteFlags::kTailShareBare) {
-            r.tail_share = RouteFlags::kTailShareDefaultRam;
-            r.file_share = RouteFlags::kTailShareDefaultFile;
+            r.tail_share = share_ram_bare;
+            r.file_share = share_file_bare;
         }
     }
     char effect[128];

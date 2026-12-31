@@ -244,7 +244,7 @@ Ranking spilling RAM tier victims by decayed lookup count (`look_score`, active 
 ## Lossy routing flags
 
 What the flags do: [quality](quality.md#lossy-routing-flags). Here k is 6, so `--route-tail-skip` takes R 1 to 5 (bare 5),
-`--route-tail-share` drops uncached experts below share `S` in RAM or `F` on disk and half the token's top weight (bare `0.1,0.2`; `0,0.2` for disk only), and
+`--route-tail-share` drops uncached experts below share `S` in RAM or `F` on disk and half the token's top weight (bare `0.15,0.25`; `0,0.2` for disk only), and
 `--route-prior` adds LAMBDA to `sqrt(softplus(logit)) + bias`, which runs about 0.5 to 3 (bare 0.1).
 
 Two cards (400 W + 180 W), the default placement (RAM tier 308 of 384 experts per layer). Speed: `basalt-bench -t conv,struct,prose
@@ -285,3 +285,14 @@ Reproduce (the base is [basalt-kld-bases](https://huggingface.co/datasets/jesdga
 basalt-bench --model DeepSeek-V4.1-Flash-1017-UD-IQ1_M.basalt --gpu 0,1 --gpu-mode peer --kld 100 --kld-base dsv41-bf16-base.kld -- --route-prior 0.1
 basalt-bench --model DeepSeek-V4.1-Flash-1017-UD-IQ1_M.basalt --gpu 0,1 --gpu-mode peer -t conv,struct,prose --seed 1 -- --route-prior 0.1
 ```
+
+`--route-tail-share` on one 24 GB card at 95 W with `DeepSeek-V4.1-Flash-1214-UD-IQ1_M.basalt` spilling to disk (`--max-context 20480 --diag-tier-frozen --diag-tier-vram 12 --diag-tier-ram 240 --ram-reserve-mib 16384 --reproducible --pool-workers 15`), 511-token teacher-forced KLD against flag-off on the same placement and interleaved `-t conv -r 2` warm decode:
+
+| `--route-tail-share` | Misses dropped | KLD (511 tok) | Top-1 | PPL ratio | `conv` warm tok/s |
+|---|---:|---:|---:|---:|---:|
+| off | 0.0% | 0.00000 | 100.00% | 1.00000 | 16.7 (16.6 / 16.8) |
+| `0.1,0.2` | 14.3% | 0.01335 | 98.63% | 1.00969 | — |
+| `0.12,0.25` | 22.7% | 0.02030 | 98.24% | 1.01116 | — |
+| `0.14,0.25` | 29.9% | 0.03074 | 97.85% | 1.02300 | — |
+| bare (`0.15,0.25`) | 31.5% | 0.03479 | 97.65% | 1.02455 | 26.2 (26.2 / 26.2, +56.9%) |
+| `0.16,0.28` | 32.3% | 0.03385 | 98.24% | 1.02062 | — |

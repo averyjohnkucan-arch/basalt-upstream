@@ -137,7 +137,8 @@ public:
         const core::Json* kv = meta ? file.meta().get("gguf_kv") : nullptr;
         const core::Json* geo = meta ? file.meta().get("geometry") : nullptr;
         const core::Json* used = geo ? geo->get("expert_used_count") : nullptr;
-        if (const std::optional<int> c = model::finish_route_flags(o, used ? (int) used->num() : 0, kRoutePriorBare, "basalt deepseek41"))
+        if (const std::optional<int> c = model::finish_route_flags(o, used ? (int) used->num() : 0, kRoutePriorBare,
+                                                                   "basalt deepseek41", 0.15f, 0.25f))
             return c;
         if (!meta) return std::nullopt;
         const core::Json* native = kv ? kv->get("deepseek41.context_length") : nullptr;

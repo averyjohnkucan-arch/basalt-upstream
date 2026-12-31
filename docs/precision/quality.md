@@ -26,8 +26,8 @@ refuses it.
   or `F` (on disk, when the model has a disk expert tier) of its token's router weight sum and less than half of its token's top
   weight (keeping rank 0 and flat/close router distributions exact). Its entries get weight 0; the other weights stay as the router
   gave them (no renormalisation). `S` is in `(0, 1)`, or `S,F` in `[0, 1)` with at least one positive (`0,0.2` skips only low-weight
-  experts on disk); the flag alone is `0.1,0.2`. The optional `tools/calibrate_route_share.py --target-kld` helper binary-searches a
-  conservative threshold against the unmodified model on your placement.
+  experts on disk); the flag alone is each model's own default (`0.15,0.25` on DeepSeek, `0.06,0.12` on Qwen4, `0.1,0.2` fallback on
+  Hy4-flash and ERNIE-5.5), chosen to keep top-1 agreement around 96% or higher against the exact model.
 - `--route-prior [LAMBDA]`: a decode window picks its top k as if every expert a GPU holds had LAMBDA added to the score the
   router ranks by: the log probability for a softmax router (Flash-Next), the biased score `s + bias` for a sqrt-softplus or
   sigmoid one (DeepSeek, Hy4, ERNIE-5.5). The weights stay the router's own scores of the picked experts, normalised over the picks as the

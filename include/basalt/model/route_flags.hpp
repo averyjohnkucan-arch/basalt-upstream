@@ -7,8 +7,8 @@
 //   --route-tail-share [S[,F]]   in a decode window an expert no GPU holds is neither copied nor computed when every entry of
 //                                the window that names it carries less than S (in RAM) or F (on disk) of its token's router
 //                                weight sum and less than half its top weight, always preserving rank 0; its entries get weight 0 and the others keep theirs.
-//                                S in (0, 1) or S,F in [0, 1) with one > 0; the flag alone = 0.1,0.2. Mutually exclusive with
-//                                --route-tail-skip.
+//                                S in (0, 1) or S,F in [0, 1) with one > 0; the flag alone = the model's measured default
+//                                (its router distribution differs). Mutually exclusive with --route-tail-skip.
 //   --route-prior [LAMBDA]       a decode window picks its k experts as if every expert a GPU holds had LAMBDA added to the
 //                           score its router takes the top k of (the log probability for a softmax router); the weights stay
 //                           the router's own, normalised over the picks as the model normalises them.  LAMBDA in (0, 16];
@@ -47,9 +47,11 @@ struct RouteFlags {
 /// is an error line and `code` 2.
 void read_route_flag(Flag flag, FlagArgs& args, RouteFlags& r, int& code);
 /// Once the model's routed experts per token (`top_k`) are known: the bare R becomes top_k - 1, an R of top_k or more is
-/// refused (exit code 2 after the error line, area `area`), bare --route-tail-share becomes 0.1,0.2, combining
-/// --route-tail-skip and --route-tail-share is refused, the bare LAMBDA becomes `prior_bare`, and each flag on is
+/// refused (exit code 2 after the error line, area `area`), bare --route-tail-share becomes (`share_ram_bare`, `share_file_bare`),
+/// combining --route-tail-skip and --route-tail-share is refused, the bare LAMBDA becomes `prior_bare`, and each flag on is
 /// added to o.lossy.
-std::optional<int> finish_route_flags(program::CommonOptions& o, int top_k, float prior_bare, const char* area);
+std::optional<int> finish_route_flags(program::CommonOptions& o, int top_k, float prior_bare, const char* area,
+                                      float share_ram_bare = RouteFlags::kTailShareDefaultRam,
+                                      float share_file_bare = RouteFlags::kTailShareDefaultFile);
 
 }  // namespace basalt::model
