@@ -79,6 +79,78 @@ const char* mode_name(program::GpuMode m) {
     return m == program::GpuMode::Peer ? "peer" : m == program::GpuMode::Split ? "split" : m == program::GpuMode::Tensor ? "tensor" : "";
 }
 
+bool cards_vram_matched(const GpuCards::Card& a, const GpuCards::Card& b) {
+    if (a.info.vram > 0 && b.info.vram > 0) return same_kind_vram(a.info.vram, b.info.vram);
+    if (a.free > 0 && b.free > 0) return same_kind_vram(a.free, b.free);
+    return true;
+}
+
+uint64_t card_vram_for_msg(const GpuCards::Card& k) {
+    return k.info.vram > 0 ? k.info.vram : k.free;
+}
+
+struct PairMatchCost {
+    int vram_mismatches = 0;
+    int non_p2p = 0;
+    int total_rank = 0;
+    int max_rank = 0;
+    std::vector<int> order;
+
+    bool operator<(const PairMatchCost& o) const {
+        if (vram_mismatches != o.vram_mismatches) return vram_mismatches < o.vram_mismatches;
+        if (non_p2p != o.non_p2p) return non_p2p < o.non_p2p;
+        if (total_rank != o.total_rank) return total_rank < o.total_rank;
+        if (max_rank != o.max_rank) return max_rank < o.max_rank;
+        return order < o.order;
+    }
+};
+
+constexpr int kUnknownP2pRank = 1000;
+
+bool nearest_fit_allowed(int L, size_t P, const std::vector<uint64_t>& below, const std::vector<uint64_t>& fixed,
+                         const std::vector<uint64_t>& room, const std::vector<int>& allowed,
+                         const std::vector<int>& prefer, std::vector<int>& first) {
+    // Nodes are boundary layers: 0, allowed[0..m-1], L.
+    std::vector<int> nodes;
+    nodes.reserve(allowed.size() + 2);
+    nodes.push_back(0);
+    for (int b : allowed) nodes.push_back(b);
+    nodes.push_back(L);
+    const size_t M = nodes.size();
+    const int64_t INF = std::numeric_limits<int64_t>::max() / 4;
+    std::vector<std::vector<int64_t>> dp(P + 1, std::vector<int64_t>(M, INF));
+    std::vector<std::vector<int>> prev(P + 1, std::vector<int>(M, -1));
+    auto fits = [&](size_t p, int a, int e) {
+        return a < e && fixed[p] + below[(size_t) e] - below[(size_t) a] <= room[p];
+    };
+    for (size_t j = 1; j + 1 < M; ++j)
+        if (fits(0, 0, nodes[j])) dp[1][j] = 0;
+    for (size_t k = 2; k <= P; ++k) {
+        const size_t j_lo = k == P ? M - 1 : k;
+        const size_t j_hi = k == P ? M - 1 : M - 1 - (P - k);
+        for (size_t j = j_lo; j <= j_hi; ++j) {
+            for (size_t i = k - 1; i < j; ++i) {
+                if (dp[k - 1][i] >= INF || !fits(k - 1, nodes[i], nodes[j])) continue;
+                const int d = nodes[i] - prefer[k - 1];
+                const int64_t cost = dp[k - 1][i] + (d < 0 ? -d : d);
+                if (cost < dp[k][j]) {
+                    dp[k][j] = cost;
+                    prev[k][j] = (int) i;
+                }
+            }
+        }
+    }
+    if (dp[P][M - 1] >= INF) return false;
+    std::vector<int> got(P, 0);
+    for (size_t k = P, j = M - 1; k >= 2; --k) {
+        const int i = prev[k][j];
+        got[k - 1] = nodes[(size_t) i];
+        j = (size_t) i;
+    }
+    first = std::move(got);
+    return true;
+}
+
 }  // namespace
 
 std::vector<int> GpuCards::peers() const {
@@ -294,6 +366,291 @@ std::string gpu_parts_line(const GpuCards& c, const std::vector<std::string>& pa
             line += (line.empty() ? "gpus: " : "; ") + (c.cards[i].info.name.empty() ? std::string("GPU") : c.cards[i].info.name) + " " +
                     parts[i];
     return line;
+}
+
+bool same_kind_vram(uint64_t a, uint64_t b) {
+    if (a == 0 || b == 0) return true;
+    const uint64_t hi = std::max(a, b);
+    const uint64_t lo = std::min(a, b);
+    return (double) (hi - lo) <= (double) hi * kSameKindVramTol;
+}
+
+NvlinkPairOrder order_nvlink_pairs(const GpuCards& c, const core::PeerTopology& topo) {
+    NvlinkPairOrder out;
+    const size_t n = c.cards.size();
+    if (n < 2 || (n % 2) != 0) {
+        out.error = "hybrid TP-2 pairing requires an even number of GPUs (at least 2), got " + std::to_string(n);
+        return out;
+    }
+
+    auto edge_info = [&](int a, int b, bool& matched, bool& has_p2p, int& rank_cost) {
+        matched = cards_vram_matched(c.cards[(size_t) a], c.cards[(size_t) b]);
+        has_p2p = topo.symmetric_peer(a, b);
+        const int r = has_p2p ? topo.symmetric_rank(a, b) : -1;
+        rank_cost = has_p2p ? (r >= 0 ? r : kUnknownP2pRank) : 0;
+    };
+
+    std::vector<int> best_order;
+    if (n <= 12) {
+        bool have_best = false;
+        PairMatchCost best;
+        PairMatchCost cur;
+        cur.order.reserve(n);
+        std::vector<uint8_t> used(n, 0);
+
+        auto dfs = [&](auto&& self) -> void {
+            size_t first = 0;
+            while (first < n && used[first]) ++first;
+            if (first == n) {
+                if (!have_best || cur < best) {
+                    best = cur;
+                    have_best = true;
+                }
+                return;
+            }
+            used[first] = 1;
+            for (size_t second = first + 1; second < n; ++second) {
+                if (used[second]) continue;
+                used[second] = 1;
+                bool matched = true, has_p2p = false;
+                int rank_cost = 0;
+                edge_info((int) first, (int) second, matched, has_p2p, rank_cost);
+
+                const int prev_max = cur.max_rank;
+                if (!matched) ++cur.vram_mismatches;
+                if (!has_p2p) ++cur.non_p2p;
+                cur.total_rank += rank_cost;
+                if (has_p2p && rank_cost > cur.max_rank) cur.max_rank = rank_cost;
+                cur.order.push_back((int) first);
+                cur.order.push_back((int) second);
+
+                self(self);
+
+                cur.order.pop_back();
+                cur.order.pop_back();
+                cur.max_rank = prev_max;
+                cur.total_rank -= rank_cost;
+                if (!has_p2p) --cur.non_p2p;
+                if (!matched) --cur.vram_mismatches;
+                used[second] = 0;
+            }
+            used[first] = 0;
+        };
+        dfs(dfs);
+        best_order = std::move(best.order);
+    } else {
+        std::vector<uint8_t> used(n, 0);
+        best_order.reserve(n);
+        for (size_t first = 0; first < n; ++first) {
+            if (used[first]) continue;
+            used[first] = 1;
+            int pick = -1;
+            int best_vm = 2, best_np = 2, best_rc = std::numeric_limits<int>::max();
+            for (size_t second = first + 1; second < n; ++second) {
+                if (used[second]) continue;
+                bool matched = true, has_p2p = false;
+                int rank_cost = 0;
+                edge_info((int) first, (int) second, matched, has_p2p, rank_cost);
+                const int vm = matched ? 0 : 1;
+                const int np = has_p2p ? 0 : 1;
+                if (pick < 0 || vm < best_vm || (vm == best_vm && np < best_np) ||
+                    (vm == best_vm && np == best_np && rank_cost < best_rc)) {
+                    pick = (int) second;
+                    best_vm = vm;
+                    best_np = np;
+                    best_rc = rank_cost;
+                }
+            }
+            used[(size_t) pick] = 1;
+            best_order.push_back((int) first);
+            best_order.push_back(pick);
+        }
+    }
+
+    out.order = std::move(best_order);
+    for (size_t i = 0; i < n; ++i) {
+        if (out.order[i] != (int) i) {
+            out.reordered = true;
+            break;
+        }
+    }
+
+    out.pairs.reserve(n / 2);
+    for (size_t i = 0; i < n; i += 2) {
+        const int a = out.order[i];
+        const int b = out.order[i + 1];
+        const GpuCards::Card& ca = c.cards[(size_t) a];
+        const GpuCards::Card& cb = c.cards[(size_t) b];
+        NvlinkPairOrder::Pair p;
+        p.a = a;
+        p.b = b;
+        p.has_p2p = topo.symmetric_peer(a, b);
+        p.perf_rank = p.has_p2p ? topo.symmetric_rank(a, b) : -1;
+        p.min_free = std::min(ca.free, cb.free);
+        p.min_vram = std::min(ca.info.vram, cb.info.vram);
+        p.vram_matched = cards_vram_matched(ca, cb);
+        out.pairs.push_back(p);
+        if (!p.vram_matched && out.error.empty()) {
+            const std::string la = ca.label.empty() ? "GPU " + std::to_string(a) : ca.label;
+            const std::string lb = cb.label.empty() ? "GPU " + std::to_string(b) : cb.label;
+            out.error = "hybrid TP-2 pair " + std::to_string(i / 2) + ": " + la + " (" + gib(card_vram_for_msg(ca)) +
+                        ") and " + lb + " (" + gib(card_vram_for_msg(cb)) + ") differ by more than 0.5% VRAM";
+        }
+    }
+    return out;
+}
+
+HybridSplitPlan plan_hybrid_split_tp2(const GpuCards& c, const core::PeerTopology& topo, const HybridSplitSpec& spec) {
+    HybridSplitPlan plan;
+    plan.topology = order_nvlink_pairs(c, topo);
+    if (!plan.topology.error.empty()) {
+        plan.error = plan.topology.error;
+        return plan;
+    }
+
+    const size_t P = plan.topology.pairs.size();
+    const int L = (int) spec.layer.size();
+    if (L < (int) P) {
+        plan.error = "hybrid split x TP-2: " + std::to_string(L) + " layers over " + std::to_string(P) + " TP-2 pairs";
+        return plan;
+    }
+
+    std::vector<uint64_t> below((size_t) L + 1, 0);
+    for (int l = 0; l < L; ++l) below[(size_t) l + 1] = below[(size_t) l] + spec.layer[(size_t) l];
+
+    auto card_room = [&](int idx) -> uint64_t {
+        if (spec.card_room.size() == c.cards.size()) return spec.card_room[(size_t) idx];
+        return c.cards[(size_t) idx].free;
+    };
+
+    std::vector<uint64_t> fixed(P, 0);
+    plan.pair_room.assign(P, 0);
+    for (size_t p = 0; p < P; ++p) {
+        const auto& pr = plan.topology.pairs[p];
+        plan.pair_room[p] = std::min(card_room(pr.a), card_room(pr.b));
+        fixed[p] = p < spec.pair_fixed.size() ? spec.pair_fixed[p] : 0;
+    }
+
+    const bool user_given = !c.given.empty() && c.given.size() == c.cards.size();
+    std::vector<double> w(P, 0.0);
+    if (user_given) {
+        for (size_t p = 0; p < P; ++p) {
+            const auto& pr = plan.topology.pairs[p];
+            w[p] = c.given[(size_t) pr.a] + c.given[(size_t) pr.b];
+        }
+    } else {
+        bool all_room = true;
+        for (size_t p = 0; p < P; ++p) {
+            w[p] = (double) plan.pair_room[p];
+            all_room = all_room && plan.pair_room[p] > 0;
+        }
+        if (!all_room) {
+            for (size_t p = 0; p < P; ++p) w[p] = (double) plan.topology.pairs[p].min_vram;
+        }
+    }
+    plan.pair_shares = normalized(w);
+
+    auto pair_label = [&](size_t p) -> std::string {
+        const auto& pr = plan.topology.pairs[p];
+        const std::string la = c.cards[(size_t) pr.a].label.empty() ? "GPU " + std::to_string(pr.a) : c.cards[(size_t) pr.a].label;
+        const std::string lb = c.cards[(size_t) pr.b].label.empty() ? "GPU " + std::to_string(pr.b) : c.cards[(size_t) pr.b].label;
+        return "TP-2 pair " + std::to_string(p) + " (" + la + " + " + lb + ")";
+    };
+
+    if (P == 1) {
+        plan.pair_first = {0};
+        plan.pair_need = {fixed[0] + below[(size_t) L]};
+        if (plan.pair_need[0] > plan.pair_room[0]) {
+            plan.error = "hybrid split x TP-2: " + pair_label(0) + " takes layers 0-" + std::to_string(L - 1) +
+                         " and needs " + gib(plan.pair_need[0]) + ", " + gib(plan.pair_room[0]) + " free";
+        }
+        return plan;
+    }
+
+    std::vector<int> allowed;
+    if (spec.allowed_cuts.empty()) {
+        allowed.reserve((size_t) (L - 1));
+        for (int b = 1; b < L; ++b) allowed.push_back(b);
+    } else {
+        for (int b : spec.allowed_cuts)
+            if (b > 0 && b < L) allowed.push_back(b);
+        std::sort(allowed.begin(), allowed.end());
+        allowed.erase(std::unique(allowed.begin(), allowed.end()), allowed.end());
+    }
+    if (allowed.size() < P - 1) {
+        plan.error = "hybrid split x TP-2: not enough allowed cut boundaries (" + std::to_string(allowed.size()) +
+                     ") for " + std::to_string(P) + " TP-2 pairs";
+        return plan;
+    }
+
+    auto is_allowed = [&](int b) { return std::binary_search(allowed.begin(), allowed.end(), b); };
+    auto fits_all = [&](const std::vector<int>& first) {
+        for (size_t p = 0; p < P; ++p) {
+            const int e = p + 1 < P ? first[p + 1] : L;
+            if (first[p] >= e) return false;
+            if (fixed[p] + below[(size_t) e] - below[(size_t) first[p]] > plan.pair_room[p]) return false;
+        }
+        return true;
+    };
+
+    if (P == 2 && !user_given && spec.preferred_cut > 0 && spec.preferred_cut < L && is_allowed(spec.preferred_cut)) {
+        std::vector<int> cand = {0, spec.preferred_cut};
+        if (fits_all(cand)) {
+            plan.pair_first = std::move(cand);
+            plan.used_preferred_cut = true;
+        }
+    }
+
+    if (plan.pair_first.empty()) {
+        uint64_t total = below[(size_t) L];
+        for (size_t p = 0; p < P; ++p) total += fixed[p];
+        plan.pair_first.assign(P, 0);
+        double want = 0.0;
+        uint64_t fixed_upto = 0;
+        for (size_t p = 0; p + 1 < P; ++p) {
+            want += plan.pair_shares[p] * (double) total;
+            fixed_upto += fixed[p];
+            const size_t remain_cuts = P - 2 - p;
+            int best = -1;
+            double best_off = -1.0;
+            for (size_t idx = 0; idx + remain_cuts < allowed.size(); ++idx) {
+                const int b = allowed[idx];
+                if (b <= plan.pair_first[p]) continue;
+                const double off = std::fabs((double) (fixed_upto + below[(size_t) b]) - want);
+                if (best_off < 0.0 || off < best_off) {
+                    best_off = off;
+                    best = b;
+                }
+            }
+            if (best < 0) {
+                plan.error = "hybrid split x TP-2: " + pair_label(p) + " has no valid layer cut";
+                return plan;
+            }
+            plan.pair_first[p + 1] = best;
+        }
+        if (!user_given && !fits_all(plan.pair_first)) {
+            std::vector<int> moved = plan.pair_first;
+            if (nearest_fit_allowed(L, P, below, fixed, plan.pair_room, allowed, plan.pair_first, moved))
+                plan.pair_first = std::move(moved);
+        }
+    }
+
+    plan.pair_need.reserve(P);
+    for (size_t p = 0; p < P; ++p) {
+        const int e = p + 1 < P ? plan.pair_first[p + 1] : L;
+        plan.pair_need.push_back(fixed[p] + below[(size_t) e] - below[(size_t) plan.pair_first[p]]);
+    }
+    for (size_t p = 0; p < P; ++p) {
+        if (plan.pair_need[p] > plan.pair_room[p]) {
+            const int a = plan.pair_first[p];
+            const int e = p + 1 < P ? plan.pair_first[p + 1] : L;
+            plan.error = "hybrid split x TP-2: " + pair_label(p) + " takes layers " + std::to_string(a) + "-" +
+                         std::to_string(e - 1) + " and needs " + gib(plan.pair_need[p]) + ", " +
+                         gib(plan.pair_room[p]) + " free";
+            return plan;
+        }
+    }
+    return plan;
 }
 
 }  // namespace basalt::model

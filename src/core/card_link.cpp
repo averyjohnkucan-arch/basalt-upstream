@@ -307,6 +307,29 @@ bool enable_pair_locked(int from, int to, bool* driver_can) {
 
 }  // namespace
 
+PeerTopology probe_peer_topology(int n) {
+    if (n <= 0) return {};
+    PeerTopology topo = PeerTopology::empty(n);
+    if (n == 1) return topo;
+    for (int a = 0; a < n; ++a) {
+        for (int b = 0; b < n; ++b) {
+            if (a == b) continue;
+            int can = 0;
+            if (cudaDeviceCanAccessPeer(&can, a, b) == cudaSuccess && can != 0) {
+                int r = -1;
+                if (cudaDeviceGetP2PAttribute(&r, cudaDevP2PAttrPerformanceRank, a, b) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    r = -1;
+                }
+                topo.set_link(a, b, true, r);
+            } else {
+                (void) cudaGetLastError();
+            }
+        }
+    }
+    return topo;
+}
+
 bool enable_peer_access_pair(int from, int to) {
     if (from < 0 || to < 0 || from == to) return false;
     std::lock_guard<std::mutex> lk(g_p2p_mu);

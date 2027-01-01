@@ -545,6 +545,169 @@ int main() {
         CHECK_EQ(gpu_start_line(one), "gpus: RTX 5090 (nvidia-smi 0)");
         CHECK(one.peers().empty() && c.peers() == std::vector<int>({1}));
     }
+
+    // ---- hybrid split x TP-2: NVLink/P2P pair ordering, 0.5% VRAM tolerance, heterogeneous cuts, fallback, 2-GPU passthrough
+    {
+        auto make_cards = [](const std::vector<uint64_t>& vrams, const std::vector<uint64_t>& frees = {}) {
+            GpuCards c;
+            c.mode = GpuMode::Split;
+            for (size_t i = 0; i < vrams.size(); ++i) {
+                GpuCards::Card k;
+                k.device = (int) i;
+                k.index = (int) i;
+                k.info.smi = (int) i;
+                k.info.name = "GPU";
+                k.info.vram = vrams[i];
+                k.free = i < frees.size() ? frees[i] : vrams[i];
+                k.label = "GPU " + std::to_string(i);
+                c.cards.push_back(k);
+            }
+            return c;
+        };
+
+        // 0.5% same-kind VRAM tolerance boundary
+        CHECK(same_kind_vram(0, 32 * GiB));
+        CHECK(same_kind_vram(32 * GiB, 32 * GiB));
+        CHECK(same_kind_vram(32 * GiB, 32 * GiB - (32 * GiB) / 200));            // exact 0.5% -> ok
+        CHECK(!same_kind_vram(32 * GiB, 32 * GiB - (32 * GiB) / 200 - 1024));    // > 0.5% -> mismatch
+
+        // 1. 4-GPU NVLink pairs [0,2] and [1,3] (sparse P2P matrix)
+        {
+            const GpuCards c = make_cards({32 * GiB, 32 * GiB, 32 * GiB, 32 * GiB});
+            basalt::core::PeerTopology topo = basalt::core::PeerTopology::empty(4);
+            topo.set_symmetric_link(0, 2, true, 0);
+            topo.set_symmetric_link(1, 3, true, 0);
+            const NvlinkPairOrder ord = order_nvlink_pairs(c, topo);
+            CHECK(ord.error.empty());
+            CHECK(ord.reordered);
+            CHECK(ord.order == std::vector<int>({0, 2, 1, 3}));
+            CHECK(ord.pairs.size() == 2);
+            CHECK(ord.pairs[0].a == 0 && ord.pairs[0].b == 2 && ord.pairs[0].has_p2p && ord.pairs[0].perf_rank == 0);
+            CHECK(ord.pairs[1].a == 1 && ord.pairs[1].b == 3 && ord.pairs[1].has_p2p && ord.pairs[1].perf_rank == 0);
+        }
+
+        // 2. 4-GPU full P2P matrix where NVLink [0,2] & [1,3] have perf_rank 0 vs PCIe perf_rank 2
+        {
+            const GpuCards c = make_cards({32 * GiB, 32 * GiB, 32 * GiB, 32 * GiB});
+            basalt::core::PeerTopology topo = basalt::core::PeerTopology::empty(4);
+            for (int a = 0; a < 4; ++a)
+                for (int b = a + 1; b < 4; ++b) topo.set_symmetric_link(a, b, true, 2);
+            topo.set_symmetric_link(0, 2, true, 0);
+            topo.set_symmetric_link(1, 3, true, 0);
+            const NvlinkPairOrder ord = order_nvlink_pairs(c, topo);
+            CHECK(ord.error.empty() && ord.reordered);
+            CHECK(ord.order == std::vector<int>({0, 2, 1, 3}));
+            CHECK(ord.pairs[0].perf_rank == 0 && ord.pairs[1].perf_rank == 0);
+        }
+
+        // 3. No-P2P fallback ordering: homogeneous 4 GPUs keep deterministic identity order [0, 1, 2, 3]
+        {
+            const GpuCards c = make_cards({32 * GiB, 32 * GiB, 32 * GiB, 32 * GiB});
+            const basalt::core::PeerTopology no_p2p = basalt::core::PeerTopology::empty(4);
+            HybridSplitSpec hs;
+            hs.layer.assign(40, GiB);
+            const HybridSplitPlan plan = plan_hybrid_split_tp2(c, no_p2p, hs);
+            CHECK(plan.error.empty());
+            CHECK(!plan.topology.reordered);
+            CHECK(plan.topology.order == std::vector<int>({0, 1, 2, 3}));
+            CHECK(!plan.topology.pairs[0].has_p2p && !plan.topology.pairs[1].has_p2p);
+            CHECK(plan.pair_first == std::vector<int>({0, 20}));
+            CHECK(plan.pair_need == std::vector<uint64_t>({20 * GiB, 20 * GiB}));
+        }
+
+        // 4. Heterogeneous pair sizing: 2x32 GiB ([0,2]) + 2x24 GiB ([1,3])
+        {
+            const GpuCards c = make_cards({32 * GiB, 24 * GiB, 32 * GiB, 24 * GiB});
+            basalt::core::PeerTopology topo = basalt::core::PeerTopology::empty(4);
+            topo.set_symmetric_link(0, 2, true, 0);
+            topo.set_symmetric_link(1, 3, true, 0);
+
+            // 4a. Unconstrained 40-layer split balances proportionally to 32:24 (23 vs 17 layers)
+            HybridSplitSpec hs;
+            hs.layer.assign(40, GiB);
+            HybridSplitPlan plan = plan_hybrid_split_tp2(c, topo, hs);
+            CHECK(plan.error.empty());
+            CHECK(plan.topology.order == std::vector<int>({0, 2, 1, 3}));
+            CHECK(plan.pair_room == std::vector<uint64_t>({32 * GiB, 24 * GiB}));
+            CHECK(plan.pair_first == std::vector<int>({0, 23}));
+            CHECK(plan.pair_need == std::vector<uint64_t>({23 * GiB, 17 * GiB}));
+            CHECK(!plan.used_preferred_cut);
+
+            // 4b. YOCO KV-source cut preference (il == 20) selected when feasible on 2x32 + 2x24
+            hs.allowed_cuts = {2, 8, 14, 20};
+            hs.preferred_cut = 20;
+            plan = plan_hybrid_split_tp2(c, topo, hs);
+            CHECK(plan.error.empty());
+            CHECK(plan.pair_first == std::vector<int>({0, 20}));
+            CHECK(plan.used_preferred_cut);
+            CHECK(plan.pair_need == std::vector<uint64_t>({20 * GiB, 20 * GiB}));
+
+            // 4c. When preferred_cut == 20 does not fit Pair 1 (only 16 GiB free), unconstrained falls back to balanced cut
+            HybridSplitSpec tight;
+            tight.layer.assign(40, GiB);
+            tight.card_room = {32 * GiB, 16 * GiB, 32 * GiB, 16 * GiB};
+            tight.preferred_cut = 20;
+            plan = plan_hybrid_split_tp2(c, topo, tight);
+            CHECK(plan.error.empty());
+            CHECK(!plan.used_preferred_cut);
+            CHECK(plan.pair_first == std::vector<int>({0, 27}));
+            CHECK(plan.pair_need == std::vector<uint64_t>({27 * GiB, 13 * GiB}));
+
+            // 4d. Allowed KV-source cuts with tight Pair 0 (16 GiB) and large Pair 1 (32 GiB) picks cut 14
+            HybridSplitSpec tight_p0;
+            tight_p0.layer.assign(40, GiB);
+            tight_p0.card_room = {16 * GiB, 32 * GiB, 16 * GiB, 32 * GiB};
+            tight_p0.allowed_cuts = {2, 8, 14, 20};
+            tight_p0.preferred_cut = 20;
+            plan = plan_hybrid_split_tp2(c, topo, tight_p0);
+            CHECK(plan.error.empty());
+            CHECK(!plan.used_preferred_cut);
+            CHECK(plan.pair_first == std::vector<int>({0, 14}));
+            CHECK(plan.pair_need == std::vector<uint64_t>({14 * GiB, 26 * GiB}));
+
+            // 4e. Impossible allowed cut (Pair 1 only 16 GiB, max allowed cut is 20 -> needs 20 GiB) is refused
+            tight.allowed_cuts = {2, 8, 14, 20};
+            plan = plan_hybrid_split_tp2(c, topo, tight);
+            CHECK(!plan.error.empty());
+
+            // 4f. Heterogeneous 2x32 + 2x24 without P2P still pairs same-VRAM cards [0,2] and [1,3]
+            const NvlinkPairOrder no_p2p_het = order_nvlink_pairs(c, basalt::core::PeerTopology::empty(4));
+            CHECK(no_p2p_het.error.empty() && no_p2p_het.reordered);
+            CHECK(no_p2p_het.order == std::vector<int>({0, 2, 1, 3}));
+        }
+
+        // 5. VRAM mismatch > 0.5% within a pair is rejected
+        {
+            const GpuCards bad4 = make_cards({32 * GiB, 24 * GiB, 16 * GiB, 12 * GiB});
+            const NvlinkPairOrder ord = order_nvlink_pairs(bad4, basalt::core::PeerTopology::empty(4));
+            CHECK(!ord.error.empty());
+            const GpuCards ok_tol = make_cards({32 * GiB, 32 * GiB - 100 * (1ull << 20)});   // ~0.3% diff
+            CHECK(order_nvlink_pairs(ok_tol, basalt::core::PeerTopology::empty(2)).error.empty());
+            const GpuCards bad_tol = make_cards({32 * GiB, 32 * GiB - 256 * (1ull << 20)});  // ~0.78% diff
+            CHECK(!order_nvlink_pairs(bad_tol, basalt::core::PeerTopology::empty(2)).error.empty());
+        }
+
+        // 6. 2-GPU passthrough and odd card count refusal
+        {
+            const GpuCards c2 = make_cards({32 * GiB, 32 * GiB});
+            basalt::core::PeerTopology topo2 = basalt::core::PeerTopology::empty(2);
+            topo2.set_symmetric_link(0, 1, true, 0);
+            HybridSplitSpec hs;
+            hs.layer.assign(40, GiB / 2);
+            hs.pair_fixed = {2 * GiB};
+            hs.preferred_cut = 20;
+            const HybridSplitPlan p2 = plan_hybrid_split_tp2(c2, topo2, hs);
+            CHECK(p2.error.empty());
+            CHECK(!p2.topology.reordered && p2.topology.order == std::vector<int>({0, 1}));
+            CHECK(p2.pair_first == std::vector<int>({0}));
+            CHECK(p2.pair_need == std::vector<uint64_t>({22 * GiB}));
+            CHECK(!p2.used_preferred_cut);
+
+            // Odd card counts are refused
+            const GpuCards c3 = make_cards({32 * GiB, 32 * GiB, 32 * GiB});
+            CHECK(!order_nvlink_pairs(c3, basalt::core::PeerTopology::empty(3)).error.empty());
+        }
+    }
     if (g_fail) return 1;
     std::printf("multi_gpu_test: ok\n");
     return 0;
