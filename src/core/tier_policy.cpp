@@ -1,6 +1,8 @@
 // src/core/tier_policy.cpp - where the experts live: the splits, the homes and the caps of the tiers (tier_policy.hpp).
 #include "basalt/core/tier_policy.hpp"
 
+#include <queue>
+
 namespace basalt::core::policy {
 
 Homes plan_homes(int n_expert, int main_slots, int peer_slots, int ram_slots, int ram_cap) {
@@ -280,6 +282,74 @@ std::vector<int64_t> layer_slots(int64_t per_layer, const std::vector<float>& we
         have += up ? 1 : -1;
     }
     return out;
+}
+
+LayerSlotPlan layer_slots_by_bytes(const std::vector<LayerSlotSpec>& layers, uint64_t vram_budget) {
+    const size_t n = layers.size();
+    LayerSlotPlan plan;
+    plan.slots.assign(n, 0);
+    plan.recent.assign(n, 0);
+    if (n == 0 || vram_budget == 0) return plan;
+
+    std::vector<int> fit_floor(n, 0);
+    uint64_t floor_bytes = 0;
+    bool floors_fit = true;
+    for (size_t l = 0; l < n; ++l) {
+        const LayerSlotSpec& sp = layers[l];
+        if (sp.unit_bytes == 0 || sp.n_expert <= 0) continue;
+        const int rec = std::max(0, sp.recent_n);
+        const int f = std::min(sp.n_expert, rec + 2);
+        fit_floor[l] = f;
+        if (f > 0 && (uint64_t) f > (vram_budget - floor_bytes) / sp.unit_bytes) {
+            floors_fit = false;
+            break;
+        }
+        floor_bytes += (uint64_t) f * sp.unit_bytes;
+    }
+
+    uint64_t rem = vram_budget;
+    if (floors_fit) {
+        for (size_t l = 0; l < n; ++l) plan.slots[l] = fit_floor[l];
+        rem -= floor_bytes;
+    }
+
+    auto marginal_gain = [&](size_t l, int k) -> double {
+        const LayerSlotSpec& sp = layers[l];
+        const int rec = std::max(0, sp.recent_n);
+        const int r = k >= rec + 2 ? k - 1 - rec : k;
+        const double s = (r >= 0 && (size_t) r < sp.share.size() && sp.share[(size_t) r] > 0.0)
+                             ? sp.share[(size_t) r]
+                             : 0.0;
+        return s / (double) sp.unit_bytes;
+    };
+
+    struct Entry {
+        double gain;
+        size_t layer;
+        bool operator<(const Entry& o) const { return gain != o.gain ? gain < o.gain : layer > o.layer; }
+    };
+    std::priority_queue<Entry> pq;
+    for (size_t l = 0; l < n; ++l) {
+        const LayerSlotSpec& sp = layers[l];
+        if (sp.unit_bytes == 0 || plan.slots[l] >= sp.n_expert || sp.unit_bytes > rem) continue;
+        pq.push({marginal_gain(l, plan.slots[l]), l});
+    }
+    while (!pq.empty() && rem > 0) {
+        const Entry top = pq.top();
+        pq.pop();
+        const size_t l = top.layer;
+        const LayerSlotSpec& sp = layers[l];
+        if (sp.unit_bytes > rem || plan.slots[l] >= sp.n_expert) continue;
+        ++plan.slots[l];
+        rem -= sp.unit_bytes;
+        if (plan.slots[l] < sp.n_expert && sp.unit_bytes <= rem) pq.push({marginal_gain(l, plan.slots[l]), l});
+    }
+
+    for (size_t l = 0; l < n; ++l) {
+        const int rec = std::max(0, layers[l].recent_n);
+        plan.recent[l] = std::min(rec, std::max(0, plan.slots[l] - 2));
+    }
+    return plan;
 }
 
 }  // namespace basalt::core::policy
