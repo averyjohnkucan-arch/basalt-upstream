@@ -947,6 +947,7 @@ int main() {
         std::vector<basalt::core::ConversationKv> saved;
         check(ks->save_cells(saved, 5).ok() && !saved.empty(), (std::string("kv=") + kv + " save_cells").c_str());
         check(ks->restore_cells(saved, 5).ok(), (std::string("kv=") + kv + " restore_cells").c_str());
+    }
     // --- 3-tier prompt MoE parity (VRAM + pinned RAM + direct file reads) for both short (T=16) and ahead (T=128)
     //     chunks against the all-resident reference session.
     {
