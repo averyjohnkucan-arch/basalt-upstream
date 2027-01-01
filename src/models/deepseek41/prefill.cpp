@@ -207,13 +207,15 @@ public:
         // the layers past the first ratio-1 layer read earlier positions through its compressed rows only, and each looks
         // back one window more than the one before: rows further from the prompt's last token than that need nothing else
         const int yl = skip_layer();
-        cut_ = yl > 0 && rows_after >= 0 ? prefillp::far_below(pos0 + n + rows_after, g_.n_layers, yl, kWindow) : 0;
-        left_rows_ = cut_ > pos0;
+        stop_ = yl > 0 && rows_after >= 0 && dump_dir_.empty() ? pos0 + n + rows_after : 0;
+        cut_ = stop_ > 0 ? prefillp::far_below(stop_, g_.n_layers, yl, kWindow) : 0;
+        left_rows_ = stop_ > 0 && prefillp::far_below_attn(stop_, g_.n_layers, g_.n_layers - 1, kWindow) > pos0;
         return run_rows(tokens, nullptr, n, pos0, hist, err, callbacks, next_tokens, next_n);
     }
     bool run_embeddings(const float* rows, int n, int64_t pos0, std::vector<int32_t>& hist, std::string& err,
                         const model::PrefillCallbacks& callbacks) override {
         cancel_ahead();
+        stop_ = 0;
         cut_ = 0;
         left_rows_ = false;
         return run_rows(nullptr, rows, n, pos0, hist, err, callbacks);
@@ -235,6 +237,7 @@ public:
         cancel_ahead();
         layer_tap = {};
         chunk_done = {};
+        stop_ = 0;
         cut_ = 0;
         left_rows_ = false;
         dual_ready_ = false;
@@ -478,6 +481,7 @@ private:
     std::vector<prefill_detail::Tick> ticks_;
     EngramReads ahead_;
     PromptHost* host_ = nullptr;   ///< the tier's: embedding and Engram pieces, the two Engram read sets
+    int64_t stop_ = 0;  ///< prompt end position for per-layer YOCO cone trimming (0 when disabled)
     int64_t cut_ = 0;   ///< positions before this one stop at skip_layer()'s compressor
     bool left_rows_ = false;
     static constexpr size_t kEngramThreads = 8;
@@ -563,10 +567,15 @@ private:
             }
         } rollback{hist, hist_before, false};
 
-        // rows before `cut` stop at layer yl's compressor; with every row before it the chunk ends there
+        // rows before `cut` stop at layer yl's compressor; past yl, each layer trims along the YOCO cone
         const int yl = skip_layer();
         const int cut = yl > 0 && cut_ > pos0 ? (int) std::min<int64_t>(cut_ - pos0, T) : 0;
-        const int n_run = cut == T ? yl + 1 : g_.n_layers;
+        int n_run = cut == T ? yl + 1 : g_.n_layers;
+        if (stop_ > 0 && cut < T) {
+            n_run = yl + 1;
+            while (n_run < g_.n_layers && prefillp::far_below_attn(stop_, g_.n_layers, n_run, kWindow) < pos0 + T)
+                ++n_run;
+        }
         // Nothing reads what leaves the last layer here (the prompt's last token runs as a decode step): once its
         // attention has written the cache, the chunk is done. A dump still gets all of it.
         const int n_ffn = cut == T ? yl : g_.n_layers - (dump_dir_.empty() ? 1 : 0);
@@ -745,11 +754,14 @@ private:
                 if (!stage_ahead(il)) return false;
             }
 
-            // past layer yl only the rows from the cut on; at it every row reaches the attention sublayer's input
-            const int r0 = yl > 0 && il > yl ? cut : 0;
-            const int r1 = yl > 0 && il >= yl ? cut : 0;
-            const int Ta = T - r0, Tf = T - r1;
-            if (cd.ffn && il < n_ffn && !cd.ffn->prime_files(il, Tf, err)) return fail(err);
+            // past layer yl each layer trims along the YOCO cone; at yl every row reaches compress_batch
+            const int r_attn = stop_ > 0 && il >= yl
+                ? (int) std::clamp<int64_t>(prefillp::far_below_attn(stop_, g_.n_layers, il, kWindow) - pos0, 0, T) : 0;
+            const int r0 = il > yl ? r_attn : 0;
+            const int r1 = stop_ > 0 && il >= yl
+                ? (int) std::clamp<int64_t>(prefillp::far_below_ffn(stop_, g_.n_layers, il, kWindow) - pos0, 0, T) : 0;
+            const int Ta = T - r0, Ta_run = T - r_attn, Tf = T - r1;
+            if (cd.ffn && Tf > 0 && il < n_ffn && !cd.ffn->prime_files(il, Tf, err)) return fail(err);
             if (layer_tap) layer_tap(il, cd.x + (size_t) r0 * 4 * n, Ta, st);
             // attention sublayer
             hc_mixes_prompt(cd.x + (size_t) r0 * 4 * n, wf(il, "hc_attn_fn.weight"), wf(il, "hc_attn_scale.weight"),
@@ -762,8 +774,10 @@ private:
                 rms_norm(cd.cur, wf(il, "attn_norm.weight"), T, (int) n, g_.rms_eps, cd.normed, st);
             }
             cudaEventRecord(ev_[(size_t) il * 3], st);
-            if (il == yl && cut > 0 && !op_[card]->compress_batch(il, pos0, cut, cd.normed, st, err)) return fail(err);
-            if (Tf > 0 && !op_[card]->attention_batch(il, pos0 + r1, Tf, tokens + r1, cd.normed + (size_t) r1 * n, cd.attn + (size_t) r1 * n, (int) n, st, err))
+            if (il == yl && r_attn > 0 && !op_[card]->compress_batch(il, pos0, r_attn, cd.normed, st, err)) return fail(err);
+            if (Ta_run > 0 && !op_[card]->attention_batch(il, pos0 + r_attn, Ta_run, tokens + r_attn,
+                                                          cd.normed + (size_t) r_attn * n, cd.attn + (size_t) r_attn * n,
+                                                          (int) n, st, err))
                 return fail(err);
             cudaEventRecord(ev_[(size_t) il * 3 + 1], st);
             if (Tf > 0 && il < n_ffn) {

@@ -75,8 +75,15 @@ public:
         core::OnDevice g(dev_);
         for (ChunkSlot& sl : slots_) release_slot(sl);
         for (void* p : allocs_) cudaFree(p);
-        for (Fixed& f : fixed_)
+        for (Fixed& f : fixed_) {
+            if (f.copied) {
+                if (f.live) cudaEventSynchronize(f.copied);
+                cudaEventDestroy(f.copied);
+                f.copied = nullptr;
+            }
+            f.live = false;
             if (f.host) cudaFreeHost(f.host);
+        }
     }
 
     bool init(std::string& err) {
@@ -117,7 +124,8 @@ public:
         // layer-independent index arrays of the full and the tail sub-chunk, uploaded once from pinned memory
         for (Fixed& f : fixed_) {
             f.dev = nullptr;
-            ok = ok && alloc(&f.dev, z.fixed) && cudaMallocHost((void**) &f.host, z.fixed) == cudaSuccess;
+            ok = ok && alloc(&f.dev, z.fixed) && cudaMallocHost((void**) &f.host, z.fixed) == cudaSuccess &&
+                 cudaEventCreateWithFlags(&f.copied, cudaEventDisableTiming) == cudaSuccess;
         }
         if (ok) {
             mmq::iota(ident_, (int64_t) S, nullptr);
@@ -134,13 +142,18 @@ public:
             return false;
         }
         ChunkSlot& sl = slots_[slot_];
-        if (il == 0 || sl.chunk_pos0 != pos0 || sl.chunk_n != T) upload_positions(sl, pos0, T, st);
+        int tok_off = 0;
+        if (il > 0 && sl.chunk_pos0 >= 0 && pos0 >= sl.chunk_pos0 && pos0 + T <= sl.chunk_pos0 + sl.chunk_n) {
+            tok_off = (int) (pos0 - sl.chunk_pos0);
+        } else {
+            upload_positions(sl, pos0, T, st);
+        }
         for (int s0 = 0; s0 < T; s0 += kSub) {
             const int S = std::min(kSub, T - s0);
             const float* xs = x + (size_t) s0 * kAttnEmbd;
             select_fixed(S, stream);
-            if (!dense_in(il, s0, S, xs, stream, err)) return false;
-            if (!sub(il, pos0, s0, S, xs, stream, err)) return false;
+            if (!dense_in(il, tok_off + s0, S, xs, stream, err)) return false;
+            if (!sub(il, pos0, s0, tok_off + s0, S, xs, stream, err)) return false;
             if (!dense_out(il, S, out + (size_t) s0 * kAttnEmbd, stream, err)) return false;
         }
         return true;
@@ -152,9 +165,14 @@ public:
             return false;
         }
         ChunkSlot& sl = slots_[slot_];
-        if (sl.chunk_pos0 != pos0 || sl.chunk_n != T) upload_positions(sl, pos0, T, (cudaStream_t) stream);
+        int tok_off = 0;
+        if (sl.chunk_pos0 >= 0 && pos0 >= sl.chunk_pos0 && pos0 + T <= sl.chunk_pos0 + sl.chunk_n) {
+            tok_off = (int) (pos0 - sl.chunk_pos0);
+        } else {
+            upload_positions(sl, pos0, T, (cudaStream_t) stream);
+        }
         for (int s0 = 0; s0 < T; s0 += kSub)
-            if (!compress_sub(il, x + (size_t) s0 * kAttnEmbd, sl.d_pos + s0, std::min(kSub, T - s0), stream, err)) return false;
+            if (!compress_sub(il, x + (size_t) s0 * kAttnEmbd, sl.d_pos + tok_off + s0, std::min(kSub, T - s0), stream, err)) return false;
         return true;
     }
 
@@ -174,6 +192,12 @@ public:
             }
             sl.chunk_pos0 = -1;
             sl.chunk_n = 0;
+        }
+        for (Fixed& f : fixed_) {
+            if (f.live) {
+                cudaEventSynchronize(f.copied);
+                f.live = false;
+            }
         }
         slot_ = 0;
         c_ = {};
@@ -286,6 +310,8 @@ private:
 
     struct Fixed {
         int32_t *dev = nullptr, *host = nullptr;
+        cudaEvent_t copied = nullptr;
+        bool live = false;
         int S = -1;
     };
 
@@ -293,6 +319,7 @@ private:
     void select_fixed(int S, void* stream) {
         Fixed& f = fixed_[S == kSub ? 0 : 1];
         if (f.S != S) {
+            if (f.live) cudaEventSynchronize(f.copied);
             f.S = S;
             int32_t* h = f.host;
             for (int g = 0; g < kAttnGroups; ++g)
@@ -302,6 +329,8 @@ private:
             bd[1] = S;
             for (int g = 0; g <= kAttnGroups; ++g) bd[2 + g] = g * S;
             cudaMemcpyAsync(f.dev, h, (size_t) (kAttnGroups * S + 16) * 4, cudaMemcpyHostToDevice, (cudaStream_t) stream);
+            cudaEventRecord(f.copied, (cudaStream_t) stream);
+            f.live = true;
         }
         wo_ids_ = f.dev;
         bounds_ = f.dev + (size_t) kAttnGroups * S;
@@ -411,8 +440,8 @@ private:
         return true;
     }
 
-    // One sub-chunk of S tokens starting at token s0 of the chunk: window, compressor, indexer, sparse attention.
-    bool sub(int il, int64_t pos0, int s0, int S, const float* x, void* stream, std::string& err) {
+    // One sub-chunk of S tokens starting at token s0 of this call (tok_idx = tok_off + s0 in the chunk slot).
+    bool sub(int il, int64_t pos0, int s0, int tok_idx, int S, const float* x, void* stream, std::string& err) {
         const int ratio = g_.compress_ratio[(size_t) il];
         const int kind = ratio ? 1 : 0;
         auto Tn = [&](const char* s) { return m_.tensor(il, s); };
@@ -422,8 +451,8 @@ private:
             return false;
         }
         const ChunkSlot& sl = slots_[slot_];
-        const int32_t *d_pos = sl.d_pos + s0, *d_start = sl.d_start + s0, *d_n = sl.d_n + s0;
-        const int32_t* d_lim = ratio ? sl.d_lim[ratio == 2 ? 1 : 0] + s0 : nullptr;
+        const int32_t *d_pos = sl.d_pos + tok_idx, *d_start = sl.d_start + tok_idx, *d_n = sl.d_n + tok_idx;
+        const int32_t* d_lim = ratio ? sl.d_lim[ratio == 2 ? 1 : 0] + tok_idx : nullptr;
         const int64_t p0 = pos0 + s0, pos_last = p0 + S - 1;
         uint8_t* ring = (*c_.ring)[(size_t) il];
 
@@ -460,10 +489,10 @@ private:
                     ia.w_proj = (const uint16_t*) ipj->ptr;
                     ia.rope_freq = c_.freq[1];
                     ia.comp_ik = (*c_.comp_ik)[(size_t) ks];
-                    ia.cand_ids = cand_ + (size_t) (s0 + g0) * kMaxCandBlocks;
-                    ia.cand_n = cand_n_ + s0 + g0;
-                    ia.out_ids = sl.ids + (size_t) (s0 + g0) * kTopK;
-                    ia.out_n = sl.idn + s0 + g0;
+                    ia.cand_ids = cand_ + (size_t) (tok_idx + g0) * kMaxCandBlocks;
+                    ia.cand_n = cand_n_ + tok_idx + g0;
+                    ia.out_ids = sl.ids + (size_t) (tok_idx + g0) * kTopK;
+                    ia.out_n = sl.idn + tok_idx + g0;
                     indexer_select_batch(ia, qr_ + (size_t) g0 * kAttnQRank, x + (size_t) g0 * kAttnEmbd, d_pos + g0, n, iws_,
                                          stream);
                 }
@@ -484,7 +513,7 @@ private:
             if (ratio) {
                 a.comp = (*c_.comp_kv)[(size_t) kv_source(il)];
                 a.comp_type = c_.format == CacheFormat::Fp8 ? LatentType::Fp4 : LatentType::F16;
-                a.sel = sl.ids + (size_t) (s0 + l0) * kTopK;
+                a.sel = sl.ids + (size_t) (tok_idx + l0) * kTopK;
                 a.n_sel = sel;
                 a.comp_limit = d_lim + l0;
             }

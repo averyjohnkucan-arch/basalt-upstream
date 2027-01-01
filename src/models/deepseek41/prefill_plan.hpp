@@ -60,6 +60,15 @@ constexpr int64_t kAheadPairs = 50000;              // (token, slot) pairs from 
 inline int64_t far_below(int64_t stop, int n_layers, int skip_layer, int window) {
     return stop - (int64_t) (n_layers - skip_layer) * (window - 1) - window;
 }
+/// Per-layer YOCO cone start for attention at layer `il` (`il >= skip_layer`): preserves exact window K/V
+/// across `[whole_from(stop, window) - (window - 1), stop)` at every layer.
+inline int64_t far_below_attn(int64_t stop, int n_layers, int il, int window) {
+    return far_below(stop, n_layers, il, window);
+}
+/// Per-layer YOCO cone start for FFN at layer `il` (`il >= skip_layer`): feeds layer `il + 1`'s attention.
+inline int64_t far_below_ffn(int64_t stop, int n_layers, int il, int window) {
+    return il + 1 < n_layers ? far_below_attn(stop, n_layers, il + 1, window) : stop;
+}
 /// Rows from here on hold what a full read would at every layer's window, for any token from here on: the state is saved or
 /// resumed only at a read's stop, and one window back from it at most.
 inline int64_t whole_from(int64_t stop, int window) { return stop > window ? stop - window : 0; }

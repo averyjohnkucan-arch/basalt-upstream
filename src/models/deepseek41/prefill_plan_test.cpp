@@ -308,6 +308,14 @@ int main() {
         const int64_t cut = far_below(kStop, kLayers, kSkip, kWin);
         const int64_t whole = whole_from(kStop, kWin);
         CHECK(cut == kStop - 2668);
+        // per-layer YOCO cone: matches far_below at kSkip, shrinks by (kWin - 1) per layer, preserves whole's window
+        CHECK(far_below_attn(kStop, kLayers, kSkip, kWin) == cut);
+        CHECK(far_below_attn(kStop, kLayers, kLayers - 1, kWin) == whole - (kWin - 1));
+        CHECK(far_below_ffn(kStop, kLayers, kLayers - 1, kWin) == kStop);
+        for (int il = kSkip; il + 1 < kLayers; ++il) {
+            CHECK(far_below_ffn(kStop, kLayers, il, kWin) == far_below_attn(kStop, kLayers, il + 1, kWin));
+            CHECK(far_below_attn(kStop, kLayers, il + 1, kWin) - far_below_attn(kStop, kLayers, il, kWin) == kWin - 1);
+        }
         // the last layer's input is wrong below this; a token at `whole` reads its window from whole - (kWin - 1)
         CHECK(whole - (kWin - 1) >= cut + (kLayers - 1 - kSkip) * (kWin - 1));
         CHECK(whole_from(50, kWin) == 0);

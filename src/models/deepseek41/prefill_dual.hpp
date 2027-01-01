@@ -60,7 +60,12 @@ bool PrefillImpl::chunk_pair(const int32_t* tok0, int T0, int64_t pos0, const in
     const size_t n = (size_t) g_.n_embd;
     const int yl = skip_layer();
     const int cut1 = yl > 0 && cut_ > pos1 ? (int) std::min<int64_t>(cut_ - pos1, T1) : 0;
-    const int n_run_1 = cut1 == T1 ? yl + 1 : g_.n_layers;
+    int n_run_1 = cut1 == T1 ? yl + 1 : g_.n_layers;
+    if (stop_ > 0 && cut1 < T1) {
+        n_run_1 = yl + 1;
+        while (n_run_1 < g_.n_layers && prefillp::far_below_attn(stop_, g_.n_layers, n_run_1, kWindow) < pos1 + T1)
+            ++n_run_1;
+    }
     const int n_ffn_1 = cut1 == T1 ? yl : g_.n_layers - 1;
     std::string err;
 
@@ -301,19 +306,23 @@ bool PrefillImpl::chunk_pair(const int32_t* tok0, int T0, int64_t pos0, const in
     float* pre_prev = pre_prev1;
     for (int il = yl; il < n_run_1; ++il) {
         core::progress_at("deepseek41 prefill: submitting tail layer", il, pos1);
-        const int r0 = il > yl ? cut1 : 0;
-        const int r1 = cut1;
-        const int Ta = T1 - r0, Tf = T1 - r1;
-        if (il < n_ffn_1 && !cd.ffn->prime_files(il, Tf, err)) return fail(err);
+        const int r_attn = stop_ > 0
+            ? (int) std::clamp<int64_t>(prefillp::far_below_attn(stop_, g_.n_layers, il, kWindow) - pos1, 0, T1) : 0;
+        const int r0 = il > yl ? r_attn : 0;
+        const int r1 = stop_ > 0
+            ? (int) std::clamp<int64_t>(prefillp::far_below_ffn(stop_, g_.n_layers, il, kWindow) - pos1, 0, T1) : 0;
+        const int Ta = T1 - r0, Ta_run = T1 - r_attn, Tf = T1 - r1;
+        if (Tf > 0 && il < n_ffn_1 && !cd.ffn->prime_files(il, Tf, err)) return fail(err);
         if (layer_tap) layer_tap(il, cd.x1 + (size_t) r0 * 4 * n, Ta, st);
         hc_mixes_prompt(cd.x1 + (size_t) r0 * 4 * n, wf(il, "hc_attn_fn.weight"), wf(il, "hc_attn_scale.weight"),
                         wf(il, "hc_attn_base.weight"), Ta, hca, cd.hc_ws, cd.coef_a1 + (size_t) r0 * kHcCoef, st);
         hc_pre_rms_norm(cd.x1 + (size_t) r0 * 4 * n, pre_prev + (size_t) r0 * kHcCoef, kHcCoef,
                         wf(il, "attn_norm.weight"), Ta, (int) n, g_.rms_eps, nullptr, cd.normed + (size_t) r0 * n, st);
         cudaEventRecord(ev_[(size_t) il * 3], st);
-        if (il == yl && cut1 > 0 && !op_[0]->compress_batch(il, pos1, cut1, cd.normed, st, err)) return fail(err);
-        if (Tf > 0 && !op_[0]->attention_batch(il, pos1 + r1, Tf, tok1 + r1, cd.normed + (size_t) r1 * n,
-                                               cd.attn + (size_t) r1 * n, (int) n, st, err))
+        if (il == yl && r_attn > 0 && !op_[0]->compress_batch(il, pos1, r_attn, cd.normed, st, err)) return fail(err);
+        if (Ta_run > 0 && !op_[0]->attention_batch(il, pos1 + r_attn, Ta_run, tok1 + r_attn,
+                                                   cd.normed + (size_t) r_attn * n, cd.attn + (size_t) r_attn * n,
+                                                   (int) n, st, err))
             return fail(err);
         cudaEventRecord(ev_[(size_t) il * 3 + 1], st);
         if (Tf > 0 && il < n_ffn_1) {
