@@ -133,11 +133,11 @@ _BACKTICK_RUN = re.compile(r"`+")
 
 
 class CodeTracker:
-    """What the answer text that has gone out leaves open: a code fence, the current line, the backtick runs of the
-    current paragraph, whether the current line is inside an indented code block, and the double quotes of the finished
-    lines. A tag opening inside code is a quoted example, text."""
+    """What the answer text that has gone out leaves open: a code fence, the current line, the open backtick run length
+    of the current paragraph, whether the current line is inside an indented code block, and the double quotes of the
+    finished lines. A tag opening inside code is a quoted example, text."""
 
-    fence, par_runs, par_open = "", 0, False
+    fence, par_open_len, par_open = "", 0, False
     _line_parts: list[str] | None = None
     _prev_blank, _indented = False, False
     fence_inherited = False       # the fence is the thinking's, still open where the answer began
@@ -170,17 +170,17 @@ class CodeTracker:
         self.fence = self.fence if keep_fence else ""
         self.fence_inherited = bool(self.fence)
         self._line_parts = []
-        self.par_runs, self.par_open = 0, False
+        self.par_open_len, self.par_open = 0, False
         self._prev_blank, self._indented = False, False
         self.block_cont = False
         self.dquotes = 0
 
     def _snap(self) -> tuple:
-        return (self.fence, self.line, self.par_runs, self.par_open, self._prev_blank, self._indented,
+        return (self.fence, self.line, self.par_open_len, self.par_open, self._prev_blank, self._indented,
                 self.fence_inherited, self.block_cont, self.dquotes)
 
     def _restore(self, snap: tuple) -> None:
-        self.fence, self.line, self.par_runs, self.par_open, self._prev_blank, self._indented, \
+        self.fence, self.line, self.par_open_len, self.par_open, self._prev_blank, self._indented, \
             self.fence_inherited, self.block_cont, self.dquotes = snap
 
     def _track(self, text: str) -> str:
@@ -233,15 +233,12 @@ class CodeTracker:
                 if (s[0] * 3) not in s[run:]:
                     self.fence, self.fence_inherited = s[0] * run, False
             elif not s:
-                self.par_runs, self.par_open = 0, False   # a paragraph ends here
+                self.par_open_len, self.par_open = 0, False   # a paragraph ends here
             elif "`" in line:
-                # The runs of backticks pair up across the paragraph, and a span stays open only while the run that
-                # opened it ENDED its line ("wrapped `example"). A run with text after it is a stray character:
-                # counting every backtick of the paragraph read each later line as inline code and hid a real call.
-                runs = self._backtick_runs(line)
-                self.par_runs += runs
-                if runs:                                  # a line without backticks does not move the last run
-                    self.par_open = line.endswith("`")
+                # CommonMark inline code spans match closing backtick runs strictly by length, skipping .NET generic
+                # arity backticks (e.g. Action`3). A span stays open across lines only while the run that opened it
+                # ENDED its line ("wrapped `example"); a stray backtick with text after it does not hide a later call.
+                self.par_open_len, self.par_open = self._scan_backticks(line, self.par_open_len, self.par_open)
             if self.fence_inherited and s:
                 # a line of the block the answer picked up, or a line of the answer's own prose: only the first
                 # lets a bare marker behind it close the thinking's block
@@ -267,6 +264,52 @@ class CodeTracker:
         """How many runs of backticks the line holds: "a `b` c" has two, "``x``" has two, "``x" has one."""
         return len(_BACKTICK_RUN.findall(line)) if "`" in line else 0
 
+    @staticmethod
+    def _is_arity_backtick(line: str, pos: int) -> bool:
+        """True when a single `` ` `` at `pos` is a .NET generic arity separator (e.g. `Action`3`): preceded by an
+        ASCII identifier (`[A-Za-z0-9_]` containing at least one ASCII letter or `_`) and immediately followed by an
+        ASCII digit (`0-9`)."""
+        if pos <= 0 or pos + 1 >= len(line):
+            return False
+        nxt = line[pos + 1]
+        if not ("0" <= nxt <= "9"):
+            return False
+        i = pos - 1
+        has_ident = False
+        while i >= 0:
+            ch = line[i]
+            if "A" <= ch <= "Z" or "a" <= ch <= "z" or ch == "_":
+                has_ident = True
+            elif not ("0" <= ch <= "9"):
+                break
+            i -= 1
+        return has_ident
+
+    @classmethod
+    def _scan_backticks(cls, line: str, open_len: int = 0, opened_at_eol: bool = False) -> tuple[int, bool]:
+        """Scan `line` for CommonMark inline backtick runs starting from `(open_len, opened_at_eol)`.
+        Closing runs match strictly by length (`length == open_len`). Single .NET generic arity backticks are skipped
+        outside code spans, and inside a 1-backtick span when a later non-arity single backtick preceded by
+        non-whitespace exists on the same line."""
+        if "`" not in line:
+            return open_len, opened_at_eol
+        runs = [(m.start(), m.end() - m.start()) for m in _BACKTICK_RUN.finditer(line)]
+        n = len(line)
+        for idx, (pos, length) in enumerate(runs):
+            if open_len == 0:
+                if length == 1 and cls._is_arity_backtick(line, pos):
+                    continue
+                open_len = length
+                opened_at_eol = (pos + length == n)
+            elif length == open_len:
+                if open_len == 1 and cls._is_arity_backtick(line, pos):
+                    if any(nl == 1 and np > 0 and not line[np - 1].isspace() and not cls._is_arity_backtick(line, np)
+                           for np, nl in runs[idx + 1:]):
+                        continue
+                open_len = 0
+                opened_at_eol = False
+        return open_len, opened_at_eol
+
     def _in_indented_block(self) -> bool:
         """The current line is part of an indented code block: four spaces or a tab, after a blank line or another such line."""
         return (self._prev_blank or self._indented) and self.line.startswith(("    ", "\t"))
@@ -277,10 +320,9 @@ class CodeTracker:
         it is the model's own."""
         if (fences and self.fence and not self.fence_inherited) or self._in_indented_block():
             return True
-        line_runs = self._backtick_runs(self.line)
-        if self.par_runs % 2 == 1 and self.par_open:
-            return line_runs % 2 == 0
-        return line_runs % 2 == 1
+        start_len = self.par_open_len if self.par_open else 0
+        open_len, _ = self._scan_backticks(self.line, start_len, self.par_open)
+        return open_len > 0
 
 def ends_in_a_quote(parser) -> bool:
     """The answer so far ends just inside a quote the model opened: one quote character whose count on its line is
@@ -297,8 +339,13 @@ def ends_in_a_quote(parser) -> bool:
     quote = line[-1]
     if len(line) - len(line.rstrip(quote)) != 1:
         return False                                          # ``` or "" is no opening quote
+    if quote == "`":
+        par_open = getattr(parser, "par_open", False)
+        start_len = getattr(parser, "par_open_len", 0) if par_open else 0
+        open_len, opened_at_eol = CodeTracker._scan_backticks(line, start_len, par_open)
+        return open_len == 1 and opened_at_eol
     before = line[-2:-1]
-    if quote != "`" and (before in (".", "!", "?") or before.isdigit()):
+    if before in (".", "!", "?") or before.isdigit():
         return False                                          # it closes the sentence's quote, or marks a measure
     if (quote == '"' and before not in (*_QUOTE_OPENERS, "=", ",")
             and (getattr(parser, "dquotes", 0) + len(_DQUOTE.findall(line))) % 2 == 0):
