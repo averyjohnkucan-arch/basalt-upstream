@@ -10,6 +10,7 @@
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/router.hpp"
+#include "basalt/kernels/tp_allreduce.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/batch_driver.hpp"
@@ -61,6 +62,10 @@ inline void dense_f32(const DevTensor& w, const float* x, void* scratch_q8_1, fl
 class AttnBatch;
 class DsparkDrafter;
 class Prefill;
+class TpWorker;
+
+/// Diagnostic override for the TP=2 link ("p2p" or "host"; empty = auto).
+std::string& tensor_link_mode();
 
 /// The most second cards whose expert tiers a start uses (gpu-mode peer takes no more cards than the main card and these).
 constexpr int kMaxSecondCards = 4;
@@ -84,6 +89,7 @@ uint64_t dspark_feature_bytes(const Pack& pack);
 
 class DsModel final : public model::LoadedModel, private model::SplitHooks {
 public:
+    DsModel();
     ~DsModel() override;
     /// The dense tensors (every one but the token embedding, read per token from the file), the context, the sessions and
     /// then the expert tier, sized from what they leave; every read queued in `reads`.
@@ -112,6 +118,27 @@ public:
     /// Device tensor `blk.<layer>.<suffix>` or a global name; null when absent.
     const DevTensor* tensor(const std::string& name) const;
     const DevTensor* tensor(int layer, const char* suffix) const { return tensor("blk." + std::to_string(layer) + "." + suffix); }
+    /// Per-rank device tensor under --gpu-mode tensor (falls back to tensor() in non-TP modes).
+    const DevTensor* tensor_rank(int rank, const std::string& name) const;
+    const DevTensor* tensor_rank(int rank, int layer, const char* suffix) const {
+        return tensor_rank(rank, "blk." + std::to_string(layer) + "." + suffix);
+    }
+    /// True when loaded with 2-card Tensor Parallel (--gpu-mode tensor).
+    bool tp2() const { return tp2_; }
+    const Geometry& local_geo() const { return tp2_ ? local_geo_ : pack_.geo; }
+    int tp_device(int rank) const { return rank == 0 ? device_ : dev1_; }
+    kernels::TpLink tp_link() const { return tp_link_; }
+    const kernels::TpSync& tp_sync(int rank) const { return tp_dec_[(size_t) rank]; }
+    TpWorker* tp_worker() const { return tp_worker_.get(); }
+    void tp_abort_all();
+    bool tp_timed_out_any() const;
+    bool tp_recover_all(int wait_ms, std::string& err);
+    void tp_recover_or_exit(int wait_ms);
+    void tp_allreduce_f32(int rank, const float* in_local, float* out, int n_elems, void* stream) const;
+    void tp_allreduce_fp16(int rank, const uint16_t* in_local, uint16_t* out, int n_elems, void* stream) const;
+    void tp_head_merge(int rank, float* logits_or_local, float* peer_logits_dst, int32_t* m_out,
+                       const float* r1_rows, const int32_t* keep_d, int T, void* stream,
+                       const float* r0_rows = nullptr) const;
     /// True when router tensor `name` is stored natively as BF16 on the device (either BF16 in pack or verified exact F32).
     bool router_stored_bf16(const std::string& name, const TensorRef& t) const {
         return is_router_weight(name) && (t.type == 30 || router_bf16_.count(name) != 0);
@@ -244,6 +271,18 @@ private:
 
     /// Opens the pack and allocates every dense tensor, their reads queued in `reads`.
     bool load(core::LoadPlan& reads, bool ple_ram, std::string& err);
+    /// Allocates and queues sharded dense weights + TpSync pairs for --gpu-mode tensor (2 GPUs).
+    bool load_tp2(const model::LoadRequest& req, core::LoadPlan& reads, std::string& err);
+    bool upload_ksplit_tp2(std::string& err);
+    void tp_free_all();
+
+    struct KSplitJob {
+        void* dst0 = nullptr;
+        void* dst1 = nullptr;
+        uint64_t stage_off = 0;
+        uint64_t rows = 0;
+        uint64_t row_bytes = 0;
+    };
 
     core::LoadPlan* planning_ = nullptr;
     CacheFormat cache_format_ = CacheFormat::Fp8;
@@ -289,6 +328,17 @@ private:
     int experts_fd_ = -1;
     core::RamTable engram_ram_;   // --ple-io ram: the table whole in memory, which the reader below reads
     std::unique_ptr<ngram::PleReader> engram_;
+    // ---- --gpu-mode tensor (2-card TP foundation)
+    bool tp2_ = false;
+    int dev1_ = -1;
+    Geometry local_geo_;
+    kernels::TpLink tp_link_ = kernels::TpLink::P2P;
+    kernels::TpSync tp_dec_[2];
+    kernels::TpSync tp_pf_[2];
+    std::unique_ptr<TpWorker> tp_worker_;
+    std::array<std::map<std::string, DevTensor>, 2> dev_tp_;
+    std::vector<uint8_t> ksplit_stage_;
+    std::vector<KSplitJob> ksplit_jobs_;
 };
 
 /// Routes `T` normalized rows of layer `il`, dispatching BF16 (type 30) or F32 (type 0) gate weights identically.

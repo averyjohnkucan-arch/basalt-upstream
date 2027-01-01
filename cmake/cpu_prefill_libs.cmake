@@ -62,7 +62,8 @@ target_include_directories(kernels_cpu PUBLIC include)
 # `-mavx512vnni` alone is not enough: VBMI is a separate feature bit.
 set_source_files_properties(src/kernels/cpu/expert.cpp
                             PROPERTIES COMPILE_OPTIONS "${_isa_avx512_flags}")
-set_source_files_properties(src/kernels/cpu/q2_avx2.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx2_flags}")
+set_source_files_properties(src/kernels/cpu/q2_avx2.cpp src/kernels/cpu/tp_allreduce_host_avx2.cpp
+                            PROPERTIES COMPILE_OPTIONS "${_isa_avx2_flags}")
 # the same Q2_0 rows with the AVX-VNNI instructions, called only behind cpu_avxvnni_ok()
 set_source_files_properties(src/kernels/cpu/q2_avx2_vnni.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avxvnni_flags}")
 if(NOT BASALT_ARM64)
