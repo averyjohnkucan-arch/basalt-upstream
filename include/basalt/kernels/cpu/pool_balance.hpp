@@ -174,4 +174,36 @@ inline std::vector<std::vector<int>> plan_l3_smt_worker_groups(int n_workers, in
     return lo;
 }
 
+/// Chooses a row-block size `r` (a positive multiple of `gran`) minimizing `waves * r`, where
+/// `blocks = ceil(rows / r)`, `jobs = ne * blocks`, and `waves = ceil(jobs / threads)`.
+/// Ties prefer larger `r` to minimize dispatch overhead.
+inline int wave_balanced_block(int rows, int gran, int ne, int threads) {
+    if (rows <= 0) return 0;
+    const int g = (std::max)(1, gran);
+    const int max_r = ((rows + g - 1) / g) * g;
+    if (ne <= 0 || threads <= 0 || rows <= g) return max_r;
+    int best_r = max_r;
+    const int64_t init_waves = ((int64_t) ne + threads - 1) / threads;
+    int64_t best_cost = init_waves * (int64_t) max_r;
+    // Scan from largest multiple of g down to g so ties keep the larger block size.
+    for (int r = max_r - g; r >= g; r -= g) {
+        const int64_t blocks = ((int64_t) rows + r - 1) / r;
+        const int64_t jobs = (int64_t) ne * blocks;
+        const int64_t waves = (jobs + threads - 1) / threads;
+        const int64_t cost = waves * (int64_t) r;
+        if (cost < best_cost) {
+            best_cost = cost;
+            best_r = r;
+        }
+    }
+    return best_r;
+}
+
+/// Returns the number of row parts `ceil(rows / r)` for the wave-balanced row-block size `r`.
+inline int wave_balanced_parts(int rows, int gran, int ne, int threads) {
+    if (rows <= 0 || ne <= 0 || threads <= 0) return 1;
+    const int r = wave_balanced_block(rows, gran, ne, threads);
+    return (std::max)(1, (rows + r - 1) / r);
+}
+
 }  // namespace basalt::kernels::cpu

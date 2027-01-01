@@ -206,6 +206,48 @@ int main(int argc, char** argv) {
             ok = ok && cpu::plan_l3_smt_worker_groups(11, 7, 0, {{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}},
                                                       {0, 1, 2, 3, 4, 5, 6, 7}).empty();
         }
+        // 10. wave_balanced_block / wave_balanced_parts: exact wave sizing, tie-breaking toward larger r, gran alignment
+        {
+            // Evenly divisible: ties prefer larger r (fewer blocks / lower dispatch overhead)
+            ok = ok && cpu::wave_balanced_block(2048, 32, 1, 16) == 128 && cpu::wave_balanced_parts(2048, 32, 1, 16) == 16;
+            ok = ok && cpu::wave_balanced_block(2048, 32, 2, 16) == 256 && cpu::wave_balanced_parts(2048, 32, 2, 16) == 8;
+            ok = ok && cpu::wave_balanced_block(2048, 32, 4, 16) == 512 && cpu::wave_balanced_parts(2048, 32, 4, 16) == 4;
+            // Coprime ne=3, threads=16: 3 full waves of 16 (blocks=16, r=128, cost=384) beats 1 wave (r=416, cost=416)
+            ok = ok && cpu::wave_balanced_block(2048, 32, 3, 16) == 128 && cpu::wave_balanced_parts(2048, 32, 3, 16) == 16;
+            // Grouped MoE down projection (3584 rows/group, 8 threads/group, gran=32)
+            ok = ok && cpu::wave_balanced_block(3584, 32, 1, 8) == 448 && cpu::wave_balanced_parts(3584, 32, 1, 8) == 8;
+            ok = ok && cpu::wave_balanced_block(3584, 32, 2, 8) == 896 && cpu::wave_balanced_parts(3584, 32, 2, 8) == 4;
+            ok = ok && cpu::wave_balanced_block(3584, 32, 3, 8) == 448 && cpu::wave_balanced_parts(3584, 32, 3, 8) == 8;
+            ok = ok && cpu::wave_balanced_block(3584, 32, 4, 8) == 1792 && cpu::wave_balanced_parts(3584, 32, 4, 8) == 2;
+            // Non-multiple of gran: always returns a multiple of gran; 100 rows, gran=32, ne=3, threads=4 -> r=32, 4 parts
+            ok = ok && cpu::wave_balanced_block(100, 32, 3, 4) == 32 && cpu::wave_balanced_parts(100, 32, 3, 4) == 4;
+            // Degenerate / guard inputs
+            ok = ok && cpu::wave_balanced_block(0, 32, 2, 8) == 0 && cpu::wave_balanced_parts(0, 32, 2, 8) == 1;
+            ok = ok && cpu::wave_balanced_block(16, 32, 2, 8) == 32 && cpu::wave_balanced_parts(16, 32, 2, 8) == 1;
+            ok = ok && cpu::wave_balanced_block(128, 32, 0, 8) == 128 && cpu::wave_balanced_parts(128, 32, 0, 8) == 1;
+            ok = ok && cpu::wave_balanced_block(128, 32, 2, 0) == 128 && cpu::wave_balanced_parts(128, 32, 2, 0) == 1;
+            ok = ok && cpu::wave_balanced_block(128, 0, 2, 8) == 32 && cpu::wave_balanced_parts(128, 0, 2, 8) == 4;
+            // Verify brute-force optimality and gran alignment across a sweep
+            for (int rows : {512, 1152, 2048, 3584}) {
+                for (int gran : {16, 32, 64}) {
+                    for (int ne = 1; ne <= 4; ++ne) {
+                        for (int th : {4, 6, 8, 12, 16}) {
+                            const int r = cpu::wave_balanced_block(rows, gran, ne, th);
+                            const int p = cpu::wave_balanced_parts(rows, gran, ne, th);
+                            ok = ok && r >= gran && r % gran == 0 && p == (rows + r - 1) / r && p >= 1;
+                            const int64_t best_w = ((int64_t) ne * p + th - 1) / th;
+                            const int64_t best_c = best_w * (int64_t) r;
+                            for (int cand = gran; cand <= rows; cand += gran) {
+                                const int64_t cb = ((int64_t) rows + cand - 1) / cand;
+                                const int64_t cw = ((int64_t) ne * cb + th - 1) / th;
+                                const int64_t cc = cw * (int64_t) cand;
+                                ok = ok && (best_c < cc || (best_c == cc && r >= cand));
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if (!ok) {
             std::printf("pool_shared_test: FAILED (L3 worker balancing or YieldSpin)\n");
             return 1;

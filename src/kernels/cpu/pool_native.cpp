@@ -13,6 +13,7 @@
 #include "sectors/planes.hpp"
 
 #include <algorithm>
+#include <cstring>
 
 namespace basalt::kernels::cpu {
 
@@ -151,6 +152,21 @@ void ExpertPool::native_down_range(int e, int r0, int r1) {
     }
     const void* hq[MAXT];
     for (int t = 0; t < j.nt; ++t) hq[t] = sb.hq[t];
+    // Per-worker 64B-aligned stack copy of small quantized down activations avoids cross-core/L3 cache-line
+    // contention immediately after native_quantize(e) on the shared SplitBufMulti::hq buffer.
+    constexpr size_t kLocalHqBytes = 3072;
+    alignas(64) uint8_t local_hq[kLocalHqBytes];
+    const bool use_sectors = platform::kX86 && !j.planes && jf.down_sectors && nfmt_->down_sectors && sector_plans_;
+    const size_t h_bytes = jf.h_bytes;
+    const size_t h_stride = (h_bytes + 63u) & ~size_t{63};
+    if (!use_sectors && r0 < r1 && j.nt > 0 && h_bytes > 0 && h_stride <= kLocalHqBytes &&
+        (size_t) j.nt <= kLocalHqBytes / h_stride) {
+        for (int t = 0; t < j.nt; ++t) {
+            uint8_t* dst = local_hq + (size_t) t * h_stride;
+            std::memcpy(dst, sb.hq[t], h_bytes);
+            hq[t] = dst;
+        }
+    }
     if (j.planes) {
         iq_planes_down_rows(jf, j.blob, j.planes, j.planes_fill, hq, j.nt, j.out, r0, r1);
         return;
