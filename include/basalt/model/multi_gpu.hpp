@@ -6,6 +6,7 @@
 // refusal with the numbers. Pure functions over byte counts and the card table: no GPU calls (architecture/multi-gpu.md).
 #pragma once
 
+#include "basalt/core/card_link.hpp"
 #include "basalt/program/gpu_select.hpp"
 
 #include <algorithm>
@@ -80,6 +81,65 @@ SplitCut split_cut(const GpuCards& c, const SplitSpec& s);
 
 /// "layers 0-29" of card `i` of a cut over `n_layers`.
 std::string cut_layers(const SplitCut& cut, size_t i, int n_layers);
+
+// ---- hybrid split x TP-2: NVLink/P2P pair ordering and pipeline cut across TP-2 pairs (Project Maya 1.2.16, MIT)
+
+/// Relative VRAM tolerance (0.5%) for considering two GPUs same-kind within a TP-2 pair.
+inline constexpr double kSameKindVramTol = 0.005;
+
+/// True iff `a` and `b` are within `kSameKindVramTol` (0.5%) of the larger value, or either is 0 (unknown).
+bool same_kind_vram(uint64_t a, uint64_t b);
+
+/// Result of grouping an even set of GPUs into logical TP-2 pairs ordered by P2P/NVLink topology.
+struct NvlinkPairOrder {
+    struct Pair {
+        int a = 0;                ///< input card index of the first card in this TP-2 pair
+        int b = 0;                ///< input card index of the second card in this TP-2 pair
+        bool has_p2p = false;     ///< symmetric P2P link between `a` and `b`
+        int perf_rank = -1;       ///< symmetric CUDA P2P performance rank (lower is faster; -1 unknown)
+        uint64_t min_free = 0;    ///< min(free[a], free[b])
+        uint64_t min_vram = 0;    ///< min(vram[a], vram[b])
+        bool vram_matched = true; ///< true iff both cards match within `kSameKindVramTol` (0.5%)
+    };
+    /// Permutation of input card indices `[0, n)` grouped as adjacent TP-2 pairs `[p0_a, p0_b, p1_a, p1_b, ...]`.
+    /// Card 0 (the main card) always remains at logical position 0.
+    std::vector<int> order;
+    std::vector<Pair> pairs;
+    bool reordered = false; ///< true iff `order` differs from identity `[0, 1, ..., n - 1]`
+    std::string error;      ///< non-empty on invalid card count or VRAM mismatch within a pair
+};
+
+/// Deterministically pairs `c.cards` into `n / 2` logical TP-2 pairs, prioritizing:
+/// 1) same-kind VRAM match within `kSameKindVramTol` (0.5%),
+/// 2) symmetric P2P connectivity (`topo.symmetric_peer`),
+/// 3) lowest P2P performance rank (`topo.symmetric_rank`, e.g. NVLink over PCIe),
+/// 4) original card order as deterministic tie-breaker (no-P2P fallback preserves `[0, 1, ..., n - 1]`).
+NvlinkPairOrder order_nvlink_pairs(const GpuCards& c, const core::PeerTopology& topo);
+
+/// Specification for planning a hybrid pipeline-split x TP-2 layout over `2 * P` GPUs.
+/// Per-layer and per-pair byte counts are the per-card (post-TP-2-sharding) bytes each card in a pair holds.
+struct HybridSplitSpec {
+    std::vector<uint64_t> layer;       ///< per layer: per-card bytes (sharded weights + KV/state)
+    std::vector<uint64_t> pair_fixed;  ///< per logical pair: fixed per-card bytes (head, drafter, scratch)
+    std::vector<uint64_t> card_room;   ///< optional per-card room indexed by `c.cards` (empty -> use `card.free`)
+    std::vector<int> allowed_cuts;     ///< optional allowed interior cut layers in `(0, L)` (empty -> any layer)
+    int preferred_cut = 0;             ///< optional preferred cut layer (e.g. a KV-source boundary) when feasible
+};
+
+struct HybridSplitPlan {
+    NvlinkPairOrder topology;           ///< logical TP-2 pairing and card permutation
+    std::vector<int> pair_first;        ///< per logical pair `p`: first layer `[pair_first[p], pair_first[p + 1])`
+    std::vector<uint64_t> pair_need;    ///< per logical pair `p`: per-card bytes needed (fixed + layers)
+    std::vector<uint64_t> pair_room;    ///< per logical pair `p`: effective per-card room `min(room[a], room[b])`
+    std::vector<double> pair_shares;    ///< per logical pair `p`: normalized shares summing to 1
+    bool used_preferred_cut = false;    ///< true iff `spec.preferred_cut` was selected
+    std::string error;                  ///< non-empty when pairing fails or no cut fits
+};
+
+/// Orders GPUs into NVLink/P2P TP-2 pairs via `order_nvlink_pairs` and plans the pipeline layer cut across pairs.
+/// Handles 2-GPU passthrough (`P = 1`, single TP-2 pair over all layers) and heterogeneous multi-pair rigs
+/// (e.g. 2x32 GB + 2x24 GB), preferring `spec.preferred_cut` when feasible and no explicit `gpu-share` was given.
+HybridSplitPlan plan_hybrid_split_tp2(const GpuCards& c, const core::PeerTopology& topo, const HybridSplitSpec& spec);
 
 // ---- peer: the main card runs every layer, the others hold experts and read prompt stages
 

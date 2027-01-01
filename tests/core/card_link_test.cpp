@@ -38,6 +38,31 @@ int main(int argc, char** argv) {
         CHECK(core::enable_peer_access(1, tried) == 0);
         CHECK(tried == 0);
 
+        // Degenerate PeerTopology probes (n <= 1 never touch CUDA devices).
+        const core::PeerTopology t0 = core::probe_peer_topology(0);
+        CHECK(t0.n == 0 && t0.valid() && t0.can_access.empty() && t0.perf_rank.empty());
+        const core::PeerTopology tn = core::probe_peer_topology(-2);
+        CHECK(tn.n == 0 && tn.valid());
+        const core::PeerTopology t1 = core::probe_peer_topology(1);
+        CHECK(t1.n == 1 && t1.valid() && !t1.peer(0, 0) && t1.rank(0, 0) == -1);
+
+        // Pure-host 4x4 PeerTopology matrix: NVLink pairs [0,2] & [1,3] (rank 0), PCIe elsewhere (rank 2).
+        core::PeerTopology t4 = core::PeerTopology::empty(4);
+        CHECK(t4.n == 4 && t4.valid());
+        t4.set_symmetric_link(0, 2, true, 0);
+        t4.set_symmetric_link(1, 3, true, 0);
+        t4.set_symmetric_link(0, 1, true, 2);
+        t4.set_link(0, 3, true, 1);   // one-way only: not symmetric
+        CHECK(t4.symmetric_peer(0, 2) && t4.symmetric_rank(0, 2) == 0);
+        CHECK(t4.symmetric_peer(1, 3) && t4.symmetric_rank(1, 3) == 0);
+        CHECK(t4.symmetric_peer(0, 1) && t4.symmetric_rank(0, 1) == 2);
+        CHECK(t4.peer(0, 3) && !t4.peer(3, 0) && !t4.symmetric_peer(0, 3) && t4.symmetric_rank(0, 3) == -1);
+        CHECK(!t4.peer(0, 0) && !t4.peer(-1, 0) && !t4.peer(0, 4) && t4.rank(0, 4) == -1);
+        // Asymmetric ranks take the conservative max.
+        t4.set_link(2, 3, true, 1);
+        t4.set_link(3, 2, true, 3);
+        CHECK(t4.symmetric_peer(2, 3) && t4.symmetric_rank(2, 3) == 3);
+
         if (g_fail) {
             std::fprintf(stderr, "card_link_test (cpu): %d failures\n", g_fail);
             return 1;
