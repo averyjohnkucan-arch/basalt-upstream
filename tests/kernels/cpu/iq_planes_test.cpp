@@ -10,6 +10,7 @@
 // untouched; (4) the error against dequantized weights summed in double.
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/cpu/expert.hpp"
+#include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/iq_planes.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 
@@ -78,18 +79,17 @@ size_t differing(const Rows& a, const Rows& b, int nt, int rows) {
 }  // namespace
 
 int main() {
-    int bad = 0;
-    for (const auto& [gu, down] : {std::pair{19, 19}, {19, 16}, {16, 22}, {16, 17}, {17, 17}}) {
+    int bad = 0, tested = 0;
+    const bool test_avx2_base = !cpu::cpu_avx512_novbmi_ok() && !cpu::cpu_avx512_ok() && cpu::cpu_avx2_ok();
+    for (const auto& [gu, down] : {std::pair{16, 16}, {19, 19}, {19, 16}, {16, 22}, {16, 17}, {17, 17}}) {
         cpu::NativeFmt f;
         std::string err;
         if (!cpu::native_fmt(gu, down, H, FF, f, err, kClamp)) {
             std::printf("native_fmt(%d, %d): %s\n", gu, down, err.c_str());
             return 1;
         }
-        if (!cpu::iq_planes_fits(f)) {
-            std::printf("iq_planes_test SKIPPED: this CPU does not compute i-quant experts from bit planes\n");
-            return 77;
-        }
+        if (!cpu::iq_planes_fits(f)) continue;
+        ++tested;
         size_t diff = 0, order = 0, outside = 0;
         Error gate_up, down_rows;
         for (int mode = 0; mode < 3; ++mode) {
@@ -109,7 +109,8 @@ int main() {
                 ap[t] = act[(size_t) t].data();
                 hp[t] = hq[(size_t) t].data();
             }
-            // rows [0, n) of the first `nt` of `in` in parts of `step`; `kind` 0 the blob, 1 the planes while written, 2 the planes
+            // rows [0, n) of the first `nt` of `in` in parts of `step`; `kind` 0 the blob, 1 planes fill, 2 planes read,
+            // 3 base AVX2 planes fill, 4 base AVX2 planes read
             const auto run = [&](bool is_down, int kind, const void* const* in, int nt, int step) {
                 const int n = is_down ? H : FF;
                 Rows out((size_t) nt, std::vector<float>((size_t) n + 1, kMark));
@@ -119,6 +120,8 @@ int main() {
                     const int e = std::min(n, r + step);
                     if (kind == 0 && is_down) cpu::native_down_rows(f, blob.data(), in, nt, o, r, e);
                     else if (kind == 0) cpu::native_gu_rows(f, blob.data(), in, nt, o, r, e);
+                    else if (kind >= 3 && is_down) cpu::iq_planes_down_rows_avx2(f, blob.data(), planes.data(), kind == 3, in, nt, o, r, e);
+                    else if (kind >= 3) cpu::iq_planes_gu_rows_avx2(f, blob.data(), planes.data(), kind == 3, in, nt, o, r, e);
                     else if (is_down) cpu::iq_planes_down_rows(f, blob.data(), planes.data(), kind == 1, in, nt, o, r, e);
                     else cpu::iq_planes_gu_rows(f, blob.data(), planes.data(), kind == 1, in, nt, o, r, e);
                 }
@@ -134,6 +137,11 @@ int main() {
                     all = run(is_down, 0, in, nt, 64);
                     diff += differing(all, run(is_down, 1, in, nt, 48), nt, n);
                     diff += differing(all, run(is_down, 2, in, nt, 96), nt, n);
+                    if (test_avx2_base) {
+                        std::fill(planes.begin(), planes.end(), (uint8_t) 0x5a);
+                        diff += differing(all, run(is_down, 3, in, nt, 48), nt, n);
+                        diff += differing(all, run(is_down, 4, in, nt, 96), nt, n);
+                    }
                 }
                 for (int t = 0; t < MAXT; ++t) order += differing({all[(size_t) t]}, run(is_down, 2, in + t, 1, 96), 1, n);
                 for (const int t : {0, MAXT - 1}) {
@@ -154,6 +162,10 @@ int main() {
                     "gate/up max abs %.3g rel %.3g, down max abs %.3g rel %.3g\n",
                     gu, down, diff, order, outside, gate_up.abs, gate_up.rel, down_rows.abs, down_rows.rel);
         bad += diff != 0 || order != 0 || outside != 0 || gate_up.rel > 1e-3 || down_rows.rel > 1e-3;
+    }
+    if (tested == 0) {
+        std::printf("iq_planes_test SKIPPED: this CPU does not compute i-quant experts from pre-unpacked copies\n");
+        return 77;
     }
     std::printf("iq_planes_test: %s\n", bad ? "FAIL" : "ok");
     return bad != 0;

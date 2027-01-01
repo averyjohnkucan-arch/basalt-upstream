@@ -53,11 +53,29 @@ void iq512_gu_rows(int, const uint8_t*, size_t, size_t, int, const void* const*,
 void iq512_novbmi_gu_rows(int, const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int) {
     absent("iq512_novbmi_gu_rows");
 }
-void iq_planes_gu_rows(const NativeFmt&, const uint8_t*, uint8_t*, bool, const void* const*, int, float* const*, int, int) {
-    absent("iq_planes_gu_rows");
+void iq_planes_gu_rows_avx512(const NativeFmt&, const uint8_t*, uint8_t*, bool, const void* const*, int, float* const*, int,
+                              int) {
+    absent("iq_planes_gu_rows_avx512");
 }
-void iq_planes_down_rows(const NativeFmt&, const uint8_t*, uint8_t*, bool, const void* const*, int, float* const*, int, int) {
-    absent("iq_planes_down_rows");
+void iq_planes_down_rows_avx512(const NativeFmt&, const uint8_t*, uint8_t*, bool, const void* const*, int, float* const*, int,
+                                int) {
+    absent("iq_planes_down_rows_avx512");
+}
+void iq_planes_gu_rows_avx2(const NativeFmt&, const uint8_t*, uint8_t*, bool, const void* const*, int, float* const*, int,
+                            int) {
+    absent("iq_planes_gu_rows_avx2");
+}
+void iq_planes_down_rows_avx2(const NativeFmt&, const uint8_t*, uint8_t*, bool, const void* const*, int, float* const*, int,
+                              int) {
+    absent("iq_planes_down_rows_avx2");
+}
+void iq_planes_gu_rows_avx2_vnni(const NativeFmt&, const uint8_t*, uint8_t*, bool, const void* const*, int, float* const*, int,
+                                 int) {
+    absent("iq_planes_gu_rows_avx2_vnni");
+}
+void iq_planes_down_rows_avx2_vnni(const NativeFmt&, const uint8_t*, uint8_t*, bool, const void* const*, int, float* const*,
+                                   int, int) {
+    absent("iq_planes_down_rows_avx2_vnni");
 }
 void iq512_rows(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) { absent("iq512_rows"); }
 void iq256_gu_rows(int, const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int) {
