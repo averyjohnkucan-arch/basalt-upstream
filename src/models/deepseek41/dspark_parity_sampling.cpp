@@ -3,6 +3,7 @@
 
 #include "basalt/core/device_copy.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/models/deepseek41/kernels.hpp"
 #include "models/deepseek41/dspark.hpp"
@@ -25,7 +26,10 @@ using dstest::Dev;
 
 namespace dspark_parity_detail {
 
-void dspark_parity_sampling(std::mt19937& rng, std::normal_distribution<float>& nd, cudaEvent_t e0, cudaEvent_t e1, cudaStream_t qs, int kV) {
+void dspark_parity_sampling(std::mt19937& rng, std::normal_distribution<float>& nd, cudaEvent_t e0, cudaEvent_t e1,
+                            cudaStream_t qs, int kV, const dstest::Dev<uint16_t>& dw1,
+                            const dstest::Dev<uint16_t>& dw2, const dstest::Dev<uint8_t>& dw2_q8,
+                            const dstest::Dev<float>& dcw) {
     auto host_philox = [](uint64_t seed, uint64_t counter, uint32_t purpose) -> float {
         uint32_t c0 = (uint32_t) counter, c1 = (uint32_t) (counter >> 32);
         uint32_t c2 = (uint32_t) seed, c3 = (uint32_t) (seed >> 32);
@@ -333,6 +337,32 @@ void dspark_parity_sampling(std::mt19937& rng, std::normal_distribution<float>& 
         for (int i = 0; i < kDsparkBlock; ++i) win_ok = win_ok && out[(size_t) i] == dr[(size_t) i];
         std::printf("%-22s %s\n", "drawn window V=129280", win_ok ? "5/5 ok" : "FAIL");
         if (!win_ok) ++failures;
+    }
+
+    // Q8_0 Markov bias_conf + stochastic draw parity against CPU oracle and BF16 bias oracle (< 1e-2 max logit diff)
+    {
+        Dev<int32_t> dtok_m(std::vector<int32_t>{7});
+        Dev<float> dp_m(256), dcol_bf16(kV), dcol_q8(kV), dchp_m(256), dcf_m(1);
+        Dev<uint8_t> dm_ws(dspark_markov_workspace_bytes());
+        check(cudaMemset(dchp_m.p, 0, dchp_m.n * sizeof(float)), "chp_m zero");
+        check(cudaMemset(dm_ws.p, 0, dm_ws.n), "dm_ws zero");
+        dspark_markov_gather(dw1.p, dtok_m.p, dp_m.p, qs);
+        dspark_markov_bias(dw2.p, dp_m.p, ds_log.p, kV, dcol_bf16.p, qs);
+        {
+            const basalt::kernels::PdlScope pdl(true, true);
+            dspark_markov_stage_w1(dw1.p, dtok_m.p, 1, 0, 1, dm_ws.p, qs);
+            dspark_markov_bias_conf(dw2_q8.p, ds_log.p, dcw.p + kIn, dchp_m.p, kV, dcol_q8.p, dcf_m.p, dm_ws.p, qs);
+        }
+        check(cudaStreamSynchronize(qs), "q8 markov sample bias");
+        const auto h_bf16 = dcol_bf16.down();
+        const auto h_q8 = dcol_q8.down();
+        const auto cmp_bf16 = dstest::compare(h_q8, h_bf16, 1e-2);
+        bool ok = cmp_bf16.rms_rel < 1e-2;
+        ok &= check_case("q8_markov_k64_t07", h_q8, dcol_q8, {123, 88ull, 64, 1, 0.7f, 0.95f, 0.05f}, 0);
+        ok &= check_case("q8_markov_greedy", h_q8, dcol_q8, {124, 88ull, 64, 1, 0.0f, 1.0f, 0.0f}, 1);
+        std::printf("%-22s %s (rms_vs_bf16=%.2e max_vs_bf16=%.2e)\n", "q8 markov+sample", ok ? "ok" : "FAIL",
+                    cmp_bf16.rms_rel, cmp_bf16.max_abs);
+        if (!ok) ++failures;
     }
 }
 

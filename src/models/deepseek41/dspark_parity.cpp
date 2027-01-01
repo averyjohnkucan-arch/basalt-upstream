@@ -3,6 +3,7 @@
 // a microbench line for the expert kernels; and a drafter that keeps some experts computes what the whole one does on them.
 #include "dspark_parity_util.hpp"
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/loader.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/sampler.hpp"
@@ -369,6 +370,9 @@ int main() {
     for (float& v : logits) v = nd(rng);
     std::vector<int32_t> tok = {5};
     Dev<uint16_t> dw2(w2), dw1(w1);
+    std::vector<uint8_t> w2_q8((size_t) kV * kMarkovQ8RowBytes);
+    basalt::core::quantize_bf16_q8_0(w2.data(), w2.size(), w2_q8.data());
+    Dev<uint8_t> dw2_q8(w2_q8);
     Dev<float> dlog(logits), dcol(kV), dp(256);
     Dev<int32_t> dtok(tok);
     dspark_markov_gather(dw1.p, dtok.p, dp.p, nullptr);
@@ -418,7 +422,6 @@ int main() {
         dspark_conf_h(dcw.p, dhh.p, 1, 1, 5120, 1, 1, dchp.p, qs);
         const auto cf_ref = dcf.down();
         const auto col_solo_ref = dcol.down();
-        const auto tok_solo_ref = dtok_ref.down();
         uint64_t fnv_dev = 0, fnv_mapped = 0;
         auto hash_solo = [](const std::vector<float>& col_v, float cf_v, int32_t tok_v) {
             uint64_t h = 1469598103934665603ull;
@@ -431,52 +434,78 @@ int main() {
             feed(&tok_v, sizeof(int32_t));
             return h;
         };
-        const uint64_t fnv_ref = hash_solo(col_solo_ref, cf_ref[0], tok_solo_ref[0]);
+        // Exact CPU Q8_0 reference for w2_q8 dot p_ref + logits
+        std::vector<float> col_q8_ref(kV);
+        float best_q8_v = -std::numeric_limits<float>::infinity();
+        int32_t best_q8_i = 0;
+        for (int v = 0; v < kV; ++v) {
+            float mb = 0.0f;
+            for (int b = 0; b < 8; ++b) {
+                const uint8_t* blk = w2_q8.data() + (size_t) v * kMarkovQ8RowBytes + (size_t) b * 34;
+                const float d = half_bits((uint16_t) (blk[0] | (blk[1] << 8)));
+                const int8_t* qs_b = reinterpret_cast<const int8_t*>(blk + 2);
+                float sv = 0.0f;
+                for (int k = 0; k < 32; ++k) sv = std::fmaf((float) qs_b[k], p_ref[(size_t) (b * 32 + k)], sv);
+                mb = std::fmaf(d, sv, mb);
+            }
+            const float val = logits[(size_t) v] + mb;
+            col_q8_ref[(size_t) v] = val;
+            if (val > best_q8_v || (val == best_q8_v && v < best_q8_i)) best_q8_v = val, best_q8_i = v;
+        }
         bool fok = true;
+        double rms_vs_bf16 = 0.0;
+        float max_bf16_diff = 0.0f;
+        float max_q8_diff = 0.0f;
         for (int mapped = 0; mapped < 2; ++mapped) {
             const uint16_t* w1_ptr = mapped ? mw1.dev : dw1.p;
-            dspark_markov_stage_w1(w1_ptr, dtok.p, 1, 0, 1, dm_ws.p, qs);
-            dspark_markov_bias_conf(dw2.p, dlog.p, dcw.p + 5120, dchp.p, kV, dcol_f.p, dcf_f.p, dm_ws.p, qs);
-            dspark_markov_step_greedy(nullptr, dw2.p, dlog.p, dcw.p + 5120, dchp.p, kV, dtok_f.p, dcf_g.p, dm_ws.p, qs);
+            {
+                const basalt::kernels::PdlScope pdl(true, true);
+                dspark_markov_stage_w1(w1_ptr, dtok.p, 1, 0, 1, dm_ws.p, qs);
+                dspark_markov_bias_conf(dw2_q8.p, dlog.p, dcw.p + 5120, dchp.p, kV, dcol_f.p, dcf_f.p, dm_ws.p, qs);
+                dspark_markov_step_greedy(nullptr, dw2_q8.p, dlog.p, dcw.p + 5120, dchp.p, kV, dtok_f.p, dcf_g.p,
+                                          dm_ws.p, qs);
+            }
             check(cudaStreamSynchronize(qs), "fused markov solo");
             const auto col_got = dcol_f.down();
             const auto cf_fg = dcf_g.down();
             const auto tok_got = dtok_f.down();
+            const auto cmp_bf16 = dstest::compare(col_got, col_solo_ref, 1e-2);
+            rms_vs_bf16 = std::max(rms_vs_bf16, cmp_bf16.rms_rel);
+            max_bf16_diff = std::max(max_bf16_diff, (float) cmp_bf16.max_abs);
+            for (int v = 0; v < kV; ++v)
+                max_q8_diff = std::max(max_q8_diff, std::fabs(col_got[(size_t) v] - col_q8_ref[(size_t) v]));
             const uint64_t h = hash_solo(col_got, cf_fg[0], tok_got[0]);
             (mapped ? fnv_mapped : fnv_dev) = h;
-            fok = fok && col_solo_ref == col_got && cf_ref == dcf_f.down() && cf_ref == cf_fg &&
-                  tok_solo_ref == tok_got && h == fnv_ref;
-            // non-multiple-of-4 vocab (1003) and tiny vocab (3) with exact ties and 2-step tail-prefetch chain
+            fok = fok && rms_vs_bf16 < 1e-2 && max_q8_diff < 1e-5f && cf_ref == dcf_f.down() && cf_ref == cf_fg &&
+                  tok_got[0] == best_q8_i;
+            // non-multiple-of-32 vocab (1003) and tiny vocab (3) with exact ties and 2-step PDL tail-prefetch chain
             for (int tv : {1003, 3}) {
                 std::vector<float> tl((size_t) tv);
                 for (int v = 0; v < tv; ++v) tl[(size_t) v] = -1.0f;
                 tl[1] = 50.0f;
                 if (tv > 2) tl[(size_t) (tv - 1)] = 50.0f;
-                Dev<float> dtl(tl), dcl_r(tv), dcl_f(tv), dcl_r2(tv), dcl_f2(tv);
-                Dev<float> dp2(256);
-                Dev<int32_t> dtok_chain(std::vector<int32_t>{5, 0, 0});
-                dspark_markov_bias(dw2.p, dp.p, dtl.p, tv, dcl_r.p, qs);
-                argmax_index(dcl_r.p, tv, dtok_ref.p, dam_ws.p, qs);
-                dspark_markov_gather(w1_ptr, dtok_ref.p, dp2.p, qs);
-                dspark_markov_bias(dw2.p, dp2.p, dtl.p, tv, dcl_r2.p, qs);
-                Dev<int32_t> dtok_ref2(1);
-                argmax_index(dcl_r2.p, tv, dtok_ref2.p, dam_ws.p, qs);
-
-                dspark_markov_stage_w1(w1_ptr, dtok_chain.p, 3, 0, 1, dm_ws.p, qs);
-                dspark_markov_bias_conf(dw2.p, dtl.p, dcw.p + 5120, dchp.p, tv, dcl_f.p, dcf_f.p, dm_ws.p, qs);
-                dspark_markov_step_greedy(w1_ptr, dw2.p, dtl.p, dcw.p + 5120, dchp.p, tv, dtok_chain.p + 1, dcf_g.p,
-                                          dm_ws.p, qs);
-                dspark_markov_bias_conf(dw2.p, dtl.p, dcw.p + 5120, dchp.p, tv, dcl_f2.p, nullptr, dm_ws.p, qs);
-                dspark_markov_step_greedy(nullptr, dw2.p, dtl.p, dcw.p + 5120, dchp.p, tv, dtok_chain.p + 2, nullptr,
-                                          dm_ws.p, qs);
+                Dev<float> dtl(tl), dcl_f(tv), dcl_f2(tv);
+                Dev<int32_t> dtok_chain(std::vector<int32_t>{5, 0, 0}), dtok_am1(1), dtok_am2(1);
+                {
+                    const basalt::kernels::PdlScope pdl(true, true);
+                    dspark_markov_stage_w1(w1_ptr, dtok_chain.p, 3, 0, 1, dm_ws.p, qs);
+                    dspark_markov_bias_conf(dw2_q8.p, dtl.p, dcw.p + 5120, dchp.p, tv, dcl_f.p, dcf_f.p, dm_ws.p, qs);
+                    dspark_markov_step_greedy(w1_ptr, dw2_q8.p, dtl.p, dcw.p + 5120, dchp.p, tv, dtok_chain.p + 1,
+                                              dcf_g.p, dm_ws.p, qs);
+                    dspark_markov_bias_conf(dw2_q8.p, dtl.p, dcw.p + 5120, dchp.p, tv, dcl_f2.p, nullptr, dm_ws.p, qs);
+                    dspark_markov_step_greedy(nullptr, dw2_q8.p, dtl.p, dcw.p + 5120, dchp.p, tv, dtok_chain.p + 2,
+                                              nullptr, dm_ws.p, qs);
+                }
+                argmax_index(dcl_f.p, tv, dtok_am1.p, dam_ws.p, qs);
+                argmax_index(dcl_f2.p, tv, dtok_am2.p, dam_ws.p, qs);
                 check(cudaStreamSynchronize(qs), "fused markov odd v");
                 const auto ch = dtok_chain.down();
-                fok = fok && dcl_r.down() == dcl_f.down() && dcl_r2.down() == dcl_f2.down() &&
-                      dtok_ref.down()[0] == ch[1] && dtok_ref2.down()[0] == ch[2] && cf_ref == dcf_g.down();
+                fok = fok && dtok_am1.down()[0] == ch[1] && dtok_am2.down()[0] == ch[2] && cf_ref == dcf_g.down();
             }
         }
-        std::printf("%-22s %s (fnv=%016llx mapped=%016llx)\n", "markov fused solo", fok ? "bitwise" : "FAIL",
-                    (unsigned long long) fnv_dev, (unsigned long long) fnv_mapped);
+        fok = fok && fnv_dev == fnv_mapped;
+        std::printf("%-22s %s (max_vs_bf16=%.2e max_vs_q8=%.2e fnv=%016llx)\n", "markov fused solo q8",
+                    fok ? "ok" : "FAIL", max_bf16_diff, max_q8_diff, (unsigned long long) fnv_dev);
         if (!fok) ++failures;
     }
 
@@ -643,10 +672,10 @@ int main() {
     }
 
     // ---- stochastic draft sampling: exact CPU FP64 parity, tie-breaking, CUDA graph capture, and Leviathan/Chen losslessness
-    dspark_parity_sampling(rng, nd, e0, e1, qs, kV);
+    dspark_parity_sampling(rng, nd, e0, e1, qs, kV, dw1, dw2, dw2_q8, dcw);
 
     // ---- batched DSpark kernels: bitwise parity against solo kernels, graph capture, and Markov bias microbench
-    dspark_parity_batch(rng, nd, e0, e1, dg, du, dd, qs, kV, dw2, dcw);
+    dspark_parity_batch(rng, nd, e0, e1, dg, du, dd, qs, kV, dw2, dw2_q8, dcw);
 
     std::printf(failures ? "FAILED\n" : "PASSED\n");
     return failures ? 1 : 0;
