@@ -5,6 +5,7 @@
 #include "basalt/kernels/tp_sync.cuh"
 #include "basalt/core/card_link.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/clock.hpp"
 
@@ -352,8 +353,8 @@ bool tp_link_choose(int dev0, int dev1, const std::string& force, TpLink& link, 
         link = TpLink::Host;
         return true;
     }
-    const bool c01 = basalt::core::can_access_peer(dev0, dev1);
-    const bool c10 = basalt::core::can_access_peer(dev1, dev0);
+    const bool c01 = basalt::core::peer_access_mode(dev0, dev1) != basalt::core::PeerAccessMode::None;
+    const bool c10 = basalt::core::peer_access_mode(dev1, dev0) != basalt::core::PeerAccessMode::None;
     const bool p2p = c01 && c10;
     if (force == "p2p") {
         if (!p2p) {
@@ -426,17 +427,13 @@ bool tp_sync_alloc(TpSync pair[2], int dev0, int dev1, int max_f32_elems, int64_
     uint8_t* const ag32_h[2] = {ag_h[1] + ag_bytes, ag_h[1] + ag_bytes + ag_f32_bytes};
 
     const int devs[2] = {dev0, dev1};
+    // Prefer per-allocation CUDA VMM peer buffers (Project Maya 1.2.16, MIT) to avoid context-wide BAR1 mappings.
+    bool use_vmm = !host && (dev0 == dev1 ? basalt::core::vmm::peer_vmm_supported(dev0, {})
+                                          : (basalt::core::can_access_peer_vmm(dev0, dev1) &&
+                                             basalt::core::can_access_peer_vmm(dev1, dev0)));
     bool ok = true;
     for (int r = 0; r < 2 && ok; ++r) {
         const basalt::core::OnDevice on(devs[r]);
-        if (!host && dev0 != dev1) {
-            if (!basalt::core::enable_peer_access_pair(devs[r], devs[1 - r])) {
-                err = "tp_sync_alloc: verified peer access unavailable between GPU " + std::to_string(devs[r]) +
-                      " and GPU " + std::to_string(devs[1 - r]);
-                ok = false;
-                break;
-            }
-        }
         auto dp = [&](void* hp) -> void* {
             void* d = nullptr;
             if (cudaHostGetDevicePointer(&d, hp, 0) != cudaSuccess) { ok = false; return nullptr; }
@@ -468,26 +465,47 @@ bool tp_sync_alloc(TpSync pair[2], int dev0, int dev1, int max_f32_elems, int64_
             if (prompt) ok = ok && cudaMalloc(&s.sl_stage, sl_bytes) == cudaSuccess;
             if (head && r == 0) s.my_head_topk = static_cast<uint64_t*>(dp(topk_h));
         } else {
-            ok = ok && cudaMalloc(&s.my_sig, sizeof(uint64_t)) == cudaSuccess &&
-                 cudaMalloc(&s.head_sig, sizeof(uint64_t)) == cudaSuccess &&
-                 cudaMemset(s.my_sig, 0, sizeof(uint64_t)) == cudaSuccess &&
-                 cudaMemset(s.head_sig, 0, sizeof(uint64_t)) == cudaSuccess;
-            if (ok && max_f32_elems > 0)
-                ok = cudaMalloc(&s.my_recv_f32, f32_bytes) == cudaSuccess && cudaMemset(s.my_recv_f32, 0, f32_bytes) == cudaSuccess;
-            if (ok && words && max_f32_elems > 0)
-                ok = cudaMalloc(&s.my_words, word_bytes(s)) == cudaSuccess &&
-                     cudaMemset(s.my_words, 0xff, word_bytes(s)) == cudaSuccess;   // kWordEmpty
-            if (ok && prompt) {
-                ok = cudaMalloc(&s.my_recv_sl, sl_bytes) == cudaSuccess;
-                if (ok && ag_bytes > 0) ok = cudaMalloc(&s.my_recv_ag, ag_bytes) == cudaSuccess;
-                if (ok && ag_f32_bytes > 0) {
-                    ok = cudaMalloc(&s.my_recv_ag_f32, ag_f32_bytes) == cudaSuccess;
-                    s.my_recv_ag = reinterpret_cast<uint16_t*>(s.my_recv_ag_f32);
+            const size_t w_bytes = (words && max_f32_elems > 0) ? up(word_bytes(s)) : 0;
+            const size_t r_topk = (head && r == 0) ? topk_bytes : 0;
+            bool allocated_vmm = false;
+            if (ok && use_vmm) {
+                const size_t peer_bytes = 512 + f32_bytes + w_bytes + sl_bytes + ag_bytes + ag_f32_bytes + r_topk;
+                const std::vector<int> peers = dev0 == dev1 ? std::vector<int>{} : std::vector<int>{devs[1 - r]};
+                std::string vmm_err;
+                if (auto vbuf = basalt::core::vmm::vmm_alloc_peer(devs[r], peers, peer_bytes, vmm_err); vbuf) {
+                    size_t off = 0;
+                    auto take = [&](size_t n) { uint8_t* p = vbuf.ptr + off; off += n; return p; };
+                    s.my_sig = reinterpret_cast<uint64_t*>(take(256));
+                    s.head_sig = reinterpret_cast<uint64_t*>(take(256));
+                    if (f32_bytes > 0) s.my_recv_f32 = reinterpret_cast<float*>(take(f32_bytes));
+                    if (w_bytes > 0) s.my_words = reinterpret_cast<uint64_t*>(take(w_bytes));
+                    if (sl_bytes > 0) s.my_recv_sl = reinterpret_cast<float*>(take(sl_bytes));
+                    if (ag_bytes > 0) s.my_recv_ag = reinterpret_cast<uint16_t*>(take(ag_bytes));
+                    if (ag_f32_bytes > 0) { s.my_recv_ag_f32 = reinterpret_cast<float*>(take(ag_f32_bytes)); s.my_recv_ag = reinterpret_cast<uint16_t*>(s.my_recv_ag_f32); }
+                    if (r_topk > 0) s.my_head_topk = reinterpret_cast<uint64_t*>(take(r_topk));
+                    ok = cudaMemset(vbuf.ptr, 0, peer_bytes) == cudaSuccess && (w_bytes == 0 || cudaMemset(s.my_words, 0xff, word_bytes(s)) == cudaSuccess);
+                    s.vmm_peer_region = new basalt::core::vmm::VmmPeerBuffer(std::move(vbuf));
+                    allocated_vmm = true;
+                } else {
+                    basalt::log::warn("basalt", "tp_sync_alloc: VMM peer alloc on CUDA%d failed (%s); falling back", devs[r], vmm_err.c_str());
                 }
             }
-            if (ok && head && r == 0)
-                ok = cudaMalloc(&s.my_head_topk, topk_bytes) == cudaSuccess &&
-                     cudaMemset(s.my_head_topk, 0, topk_bytes) == cudaSuccess;
+            if (ok && !allocated_vmm) {
+                if (dev0 != dev1 && !basalt::core::enable_peer_access_pair(devs[r], devs[1 - r])) {
+                    err = "tp_sync_alloc: verified peer access unavailable between GPU " + std::to_string(devs[r]) + " and GPU " + std::to_string(devs[1 - r]);
+                    ok = false; break;
+                }
+                auto alloc0 = [&](auto*& p, size_t n, int fill = 0) { return cudaMalloc(&p, n) == cudaSuccess && (fill < 0 || cudaMemset(p, fill, n) == cudaSuccess); };
+                ok = alloc0(s.my_sig, sizeof(uint64_t)) && alloc0(s.head_sig, sizeof(uint64_t));
+                if (ok && max_f32_elems > 0) ok = alloc0(s.my_recv_f32, f32_bytes);
+                if (ok && w_bytes > 0) ok = alloc0(s.my_words, word_bytes(s), 0xff);   // kWordEmpty
+                if (ok && prompt) {
+                    ok = alloc0(s.my_recv_sl, sl_bytes, -1);
+                    if (ok && ag_bytes > 0) ok = alloc0(s.my_recv_ag, ag_bytes, -1);
+                    if (ok && ag_f32_bytes > 0) { ok = alloc0(s.my_recv_ag_f32, ag_f32_bytes, -1); s.my_recv_ag = reinterpret_cast<uint16_t*>(s.my_recv_ag_f32); }
+                }
+                if (ok && r_topk > 0) ok = alloc0(s.my_head_topk, topk_bytes);
+            }
         }
         ok = ok &&
              cudaMalloc(&s.my_epoch, sizeof(uint64_t)) == cudaSuccess &&
@@ -581,7 +599,9 @@ void tp_sync_free(TpSync pair[2]) {
                 for (void* ev : {pair[r].sl_in_ev[sl], pair[r].sl_sent_ev[sl], pair[r].sl_sum_ev[sl],
                                   pair[r].sl_push_ev[sl], pair[r].sl_ag_ev[sl]})
                     if (ev) cudaEventDestroy(static_cast<cudaEvent_t>(ev));
-            if (pair[r].link == TpLink::P2P) {   // with host memory these live in the region
+            if (pair[r].vmm_peer_region) {
+                delete static_cast<basalt::core::vmm::VmmPeerBuffer*>(pair[r].vmm_peer_region);
+            } else if (pair[r].link == TpLink::P2P) {   // with host memory these live in the region
                 if (pair[r].my_sig) cudaFree(pair[r].my_sig);
                 if (pair[r].head_sig) cudaFree(pair[r].head_sig);
                 if (pair[r].my_recv_f32) cudaFree(pair[r].my_recv_f32);

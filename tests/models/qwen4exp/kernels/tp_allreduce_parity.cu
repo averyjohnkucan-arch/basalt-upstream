@@ -35,6 +35,8 @@
 // at 8,192 rows (each rank's bytes on the link) and of plain copies of the same bytes both ways at once (into the
 // peer's VRAM over P2P, out to and in from pinned host memory over host memory): the rate the link gives the sliced
 // all-reduce.
+#include "basalt/core/card_link.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/kernels/tp_rows.hpp"
 #include "basalt/kernels/tp_sync.cuh"
 #include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
@@ -304,9 +306,15 @@ void check_head(Pair& p, int T, int keep, bool striped, uint32_t seed, int winne
     }
     const bool host = p.link == TpLink::Host;
     float *logits = nullptr, *rows0 = nullptr, *y1d = nullptr, *stage = nullptr;
+    basalt::core::vmm::VmmPeerBuffer logits_vmm;
     int32_t *m_out = nullptr, *keep_d[2] = {nullptr, nullptr};
     CK(cudaSetDevice(g_dev[0]));
-    CK(cudaMalloc(&logits, (size_t) T * V * 4));
+    if (!host && g_dev[0] != g_dev[1] && basalt::core::can_access_peer_vmm(g_dev[1], g_dev[0])) {
+        std::string vmm_err;
+        logits_vmm = basalt::core::vmm::vmm_alloc_peer(g_dev[0], {g_dev[1]}, (size_t) T * V * 4, vmm_err);
+        if (logits_vmm) logits = reinterpret_cast<float*>(logits_vmm.data());
+    }
+    if (!logits) CK(cudaMalloc(&logits, (size_t) T * V * 4));
     CK(cudaMemset(logits, 0xff, (size_t) T * V * 4));
     CK(cudaMalloc(&m_out, (size_t) T * 4));
     if (striped) {
@@ -379,7 +387,8 @@ void check_head(Pair& p, int T, int keep, bool striped, uint32_t seed, int winne
             if (std::memcmp(g, e.data(), (size_t) V * 4) != 0) ++bad;
         }
     }
-    CK(cudaFree(logits));
+    if (logits_vmm) logits_vmm.reset();
+    else CK(cudaFree(logits));
     CK(cudaFree(m_out));
     if (rows0) CK(cudaFree(rows0));
     if (stage) CK(cudaFreeHost(stage));

@@ -9,6 +9,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace basalt::core::vmm {
@@ -77,5 +78,46 @@ bool set_access(uint8_t* va, uint64_t bytes, bool read_only, bool* out_of_memory
 /// Unmaps `[va, va + bytes)` without releasing any handle (the mapping's reference goes with it).
 bool unmap_only(uint8_t* va, uint64_t bytes);
 bool release(unsigned long long handle);
+
+/// Rounds `bytes` up to a multiple of `granularity`; returns 0 when `bytes` or `granularity` is 0 or on overflow.
+size_t align_up_granularity(size_t bytes, size_t granularity) noexcept;
+
+/// Whether `owner_dev` and all distinct devices in `peer_devs` support CUDA VMM.
+bool peer_vmm_supported(int owner_dev, const std::vector<int>& peer_devs);
+
+/// Per-allocation CUDA VMM peer-accessible device buffer (inspired by Project Maya 1.2.16, MIT).
+/// Grants peer read/write access only to this allocation via `cuMemSetAccess`, avoiding context-wide
+/// `cudaDeviceEnablePeerAccess` BAR1 mappings on small-BAR1 / non-ReBAR cards.
+/// RAII move-only handle: destruction runs `cuMemUnmap` -> `cuMemRelease` -> `cuMemAddressFree`.
+struct VmmPeerBuffer {
+    uint8_t* ptr = nullptr;
+    size_t requested_bytes = 0;
+    size_t mapped_bytes = 0;
+    unsigned long long handle = 0;
+    int owner_dev = -1;
+    std::vector<int> peer_devs;
+
+    VmmPeerBuffer() = default;
+    ~VmmPeerBuffer() { reset(); }
+
+    VmmPeerBuffer(const VmmPeerBuffer&) = delete;
+    VmmPeerBuffer& operator=(const VmmPeerBuffer&) = delete;
+
+    VmmPeerBuffer(VmmPeerBuffer&& other) noexcept;
+    VmmPeerBuffer& operator=(VmmPeerBuffer&& other) noexcept;
+
+    void reset() noexcept;
+    bool valid() const noexcept { return ptr != nullptr && mapped_bytes > 0 && handle != 0; }
+    explicit operator bool() const noexcept { return valid(); }
+    void* data() const noexcept { return ptr; }
+    size_t size() const noexcept { return mapped_bytes; }
+};
+
+/// Allocates a VMM device buffer on `owner_dev` of at least `bytes` (rounded up to the maximum
+/// `CU_MEM_ALLOC_GRANULARITY_MINIMUM` across `owner_dev` and `peer_devs`), backed by `cuMemCreate`,
+/// `cuMemAddressReserve`, and `cuMemMap`, and grants `CU_MEM_ACCESS_FLAGS_PROT_READWRITE` to `owner_dev` and
+/// every distinct `peer_dev` where `cudaDeviceCanAccessPeer(peer_dev, owner_dev)` is true.
+/// Returns an invalid `VmmPeerBuffer` and sets `err` on failure.
+VmmPeerBuffer vmm_alloc_peer(int owner_dev, const std::vector<int>& peer_devs, size_t bytes, std::string& err);
 
 }  // namespace basalt::core::vmm

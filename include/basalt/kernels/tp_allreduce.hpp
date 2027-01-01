@@ -31,6 +31,7 @@ struct TpSync {
     int max_f32_elems = 0;          ///< per-slot FP32 capacity
     TpLink link = TpLink::P2P;
     uint8_t* h_region = nullptr;    ///< TpLink::Host: the pair's mapped pinned region (mailboxes, flags, top-k inbox)
+    void* vmm_peer_region = nullptr;///< TpLink::P2P: owned VmmPeerBuffer holding peer-accessible mailboxes/flags (null for legacy)
 
     uint64_t* my_epoch = nullptr;   ///< local VRAM [1], monotonic counter
     uint64_t* my_sig = nullptr;     ///< [1] written by the peer (local VRAM, or the host region)

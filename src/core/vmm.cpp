@@ -1,11 +1,14 @@
 // src/core/vmm.cpp - the driver's virtual memory functions through the runtime's entry points (no link against the
 // driver library).  Read the header first.
 #include "basalt/core/vmm.hpp"
+#include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
 
 #include <cuda_runtime.h>
 #include <cuda.h>
 #include <algorithm>
+#include <string>
+#include <utility>
 #include <vector>
 
 namespace basalt::core::vmm {
@@ -356,6 +359,222 @@ bool release(unsigned long long handle) {
     if (r == CUDA_SUCCESS) return true;
     basalt::log::error("basalt memory", "cuMemRelease failed: %s (%d)", error_name(r), (int) r);
     return false;
+}
+
+size_t align_up_granularity(size_t bytes, size_t granularity) noexcept {
+    if (bytes == 0 || granularity == 0) return 0;
+    const size_t rem = bytes % granularity;
+    if (rem == 0) return bytes;
+    const size_t add = granularity - rem;
+    if (bytes > SIZE_MAX - add) return 0;
+    return bytes + add;
+}
+
+namespace {
+bool device_vmm_supported(int dev) {
+    if (dev < 0) return false;
+    const Fns& v = fns();
+    int sup = 0;
+    CUdevice cu = 0;
+    return v.ok && v.device_get(&cu, dev) == CUDA_SUCCESS &&
+           v.attribute(&sup, CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, cu) == CUDA_SUCCESS &&
+           sup != 0;
+}
+}  // namespace
+
+bool peer_vmm_supported(int owner_dev, const std::vector<int>& peer_devs) {
+    if (!device_vmm_supported(owner_dev)) return false;
+    for (const int p : peer_devs) {
+        if (p == owner_dev) continue;
+        if (!device_vmm_supported(p)) return false;
+    }
+    return true;
+}
+
+VmmPeerBuffer::VmmPeerBuffer(VmmPeerBuffer&& other) noexcept
+    : ptr(other.ptr),
+      requested_bytes(other.requested_bytes),
+      mapped_bytes(other.mapped_bytes),
+      handle(other.handle),
+      owner_dev(other.owner_dev),
+      peer_devs(std::move(other.peer_devs)) {
+    other.ptr = nullptr;
+    other.requested_bytes = 0;
+    other.mapped_bytes = 0;
+    other.handle = 0;
+    other.owner_dev = -1;
+    other.peer_devs.clear();
+}
+
+VmmPeerBuffer& VmmPeerBuffer::operator=(VmmPeerBuffer&& other) noexcept {
+    if (this == &other) return *this;
+    reset();
+    ptr = other.ptr;
+    requested_bytes = other.requested_bytes;
+    mapped_bytes = other.mapped_bytes;
+    handle = other.handle;
+    owner_dev = other.owner_dev;
+    peer_devs = std::move(other.peer_devs);
+    other.ptr = nullptr;
+    other.requested_bytes = 0;
+    other.mapped_bytes = 0;
+    other.handle = 0;
+    other.owner_dev = -1;
+    other.peer_devs.clear();
+    return *this;
+}
+
+void VmmPeerBuffer::reset() noexcept {
+    const Fns& v = fns();
+    if (v.ok) {
+        const CUdeviceptr va = reinterpret_cast<CUdeviceptr>(ptr);
+        if (ptr != nullptr && mapped_bytes > 0) {
+            const CUresult ru = v.unmap(va, mapped_bytes);
+            if (ru != CUDA_SUCCESS) {
+                basalt::log::warn("basalt memory", "VmmPeerBuffer cuMemUnmap failed: %s (%d)", error_name(ru),
+                                  (int) ru);
+            }
+        }
+        if (handle != 0) {
+            const CUresult rr = v.release((CUmemGenericAllocationHandle) handle);
+            if (rr != CUDA_SUCCESS) {
+                basalt::log::warn("basalt memory", "VmmPeerBuffer cuMemRelease failed: %s (%d)", error_name(rr),
+                                  (int) rr);
+            }
+        }
+        if (ptr != nullptr && mapped_bytes > 0) {
+            const CUresult rf = v.address_free(va, mapped_bytes);
+            if (rf != CUDA_SUCCESS) {
+                basalt::log::warn("basalt memory", "VmmPeerBuffer cuMemAddressFree failed: %s (%d)", error_name(rf),
+                                  (int) rf);
+            }
+        }
+    }
+    ptr = nullptr;
+    requested_bytes = 0;
+    mapped_bytes = 0;
+    handle = 0;
+    owner_dev = -1;
+    peer_devs.clear();
+}
+
+// Per-allocation CUDA VMM peer access (inspired by Project Maya 1.2.16, MIT).
+VmmPeerBuffer vmm_alloc_peer(int owner_dev, const std::vector<int>& peer_devs, size_t bytes, std::string& err) {
+    err.clear();
+    if (owner_dev < 0) {
+        err = "vmm_alloc_peer: invalid owner device";
+        return {};
+    }
+    if (bytes == 0) {
+        err = "vmm_alloc_peer: bytes must be non-zero";
+        return {};
+    }
+    const Fns& v = fns();
+    if (!v.ok) {
+        err = "vmm_alloc_peer: CUDA VMM driver entry points unavailable";
+        return {};
+    }
+    if (!device_vmm_supported(owner_dev)) {
+        err = "vmm_alloc_peer: CUDA" + std::to_string(owner_dev) + " does not support virtual memory management";
+        return {};
+    }
+
+    const CUmemAllocationProp owner_prop = device_prop(owner_dev);
+    size_t max_gran = 0;
+    if (const CUresult r = v.granularity(&max_gran, &owner_prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM);
+        r != CUDA_SUCCESS || max_gran == 0) {
+        err = std::string("vmm_alloc_peer: cuMemGetAllocationGranularity(owner) failed: ") + error_name(r);
+        return {};
+    }
+
+    std::vector<int> granted_peers;
+    for (const int p : peer_devs) {
+        if (p < 0) {
+            err = "vmm_alloc_peer: invalid peer device";
+            return {};
+        }
+        if (p == owner_dev) continue;
+        if (std::find(granted_peers.begin(), granted_peers.end(), p) != granted_peers.end()) continue;
+        int can = 0;
+        const cudaError_t ce = cudaDeviceCanAccessPeer(&can, p, owner_dev);
+        if (ce != cudaSuccess) {
+            (void) cudaGetLastError();
+            continue;
+        }
+        if (!can) continue;
+        if (!device_vmm_supported(p)) {
+            err = "vmm_alloc_peer: peer CUDA" + std::to_string(p) + " does not support virtual memory management";
+            return {};
+        }
+        const CUmemAllocationProp peer_prop = device_prop(p);
+        size_t peer_gran = 0;
+        if (const CUresult r = v.granularity(&peer_gran, &peer_prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM);
+            r != CUDA_SUCCESS || peer_gran == 0) {
+            err = std::string("vmm_alloc_peer: cuMemGetAllocationGranularity(peer) failed: ") + error_name(r);
+            return {};
+        }
+        max_gran = std::max(max_gran, peer_gran);
+        granted_peers.push_back(p);
+    }
+
+    const size_t aligned = align_up_granularity(bytes, max_gran);
+    if (aligned == 0) {
+        err = "vmm_alloc_peer: allocation size overflow rounding to VMM granularity";
+        return {};
+    }
+
+    // Ensure primary contexts are initialized on owner and granted peers before cuMemCreate / cuMemSetAccess.
+    {
+        const OnDevice on_owner(owner_dev);
+        (void) cudaFree(nullptr);
+    }
+    for (const int p : granted_peers) {
+        const OnDevice on_peer(p);
+        (void) cudaFree(nullptr);
+    }
+
+    CUmemGenericAllocationHandle h = 0;
+    if (const CUresult r = v.create(&h, aligned, &owner_prop, 0); r != CUDA_SUCCESS) {
+        err = std::string("vmm_alloc_peer: cuMemCreate failed: ") + error_name(r);
+        return {};
+    }
+
+    CUdeviceptr va = 0;
+    if (const CUresult r = v.reserve(&va, aligned, max_gran, 0, 0); r != CUDA_SUCCESS) {
+        v.release(h);
+        err = std::string("vmm_alloc_peer: cuMemAddressReserve failed: ") + error_name(r);
+        return {};
+    }
+
+    if (const CUresult r = v.map(va, aligned, 0, h, 0); r != CUDA_SUCCESS) {
+        v.address_free(va, aligned);
+        v.release(h);
+        err = std::string("vmm_alloc_peer: cuMemMap failed: ") + error_name(r);
+        return {};
+    }
+
+    std::vector<CUmemAccessDesc> access;
+    access.reserve(1 + granted_peers.size());
+    access.push_back({{CU_MEM_LOCATION_TYPE_DEVICE, owner_dev}, CU_MEM_ACCESS_FLAGS_PROT_READWRITE});
+    for (const int p : granted_peers) {
+        access.push_back({{CU_MEM_LOCATION_TYPE_DEVICE, p}, CU_MEM_ACCESS_FLAGS_PROT_READWRITE});
+    }
+    if (const CUresult r = v.set_access(va, aligned, access.data(), access.size()); r != CUDA_SUCCESS) {
+        v.unmap(va, aligned);
+        v.release(h);
+        v.address_free(va, aligned);
+        err = std::string("vmm_alloc_peer: cuMemSetAccess failed: ") + error_name(r);
+        return {};
+    }
+
+    VmmPeerBuffer buf;
+    buf.ptr = reinterpret_cast<uint8_t*>(va);
+    buf.requested_bytes = bytes;
+    buf.mapped_bytes = aligned;
+    buf.handle = (unsigned long long) h;
+    buf.owner_dev = owner_dev;
+    buf.peer_devs = std::move(granted_peers);
+    return buf;
 }
 
 }  // namespace basalt::core::vmm

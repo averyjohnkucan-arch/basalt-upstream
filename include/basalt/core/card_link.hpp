@@ -8,12 +8,31 @@
 
 namespace basalt::core {
 
+/// How peer access is established for an ordered device pair.
+enum class PeerAccessMode : uint8_t {
+    None,
+    Legacy,   ///< Context-wide cudaDeviceEnablePeerAccess
+    PeerVmm,  ///< Per-allocation CUDA VMM peer access via cuMemSetAccess (Project Maya 1.2.16, MIT)
+};
+
 /// Opts the ordered pair `from -> to` into CUDA peer access once per process and verifies data integrity over the
 /// link (`cudaMemcpyPeer` DMA in both directions plus direct UVA kernel read/write). If the integrity probe fails
 /// (e.g. silent PCIe/IOMMU corruption), peer access is immediately disabled for both directions of the pair, both
 /// directions are cached as unusable, and a warning is logged. Returns true iff verified peer access `from -> to`
 /// is active.
 bool enable_peer_access_pair(int from, int to);
+
+/// Verifies per-allocation CUDA VMM peer access (`from -> to`) once per process using `vmm::vmm_alloc_peer`
+/// (DMA pull/push + direct UVA kernel read/write) without calling context-wide `cudaDeviceEnablePeerAccess`.
+/// Returns true iff verified VMM peer access is active for `from -> to`.
+bool verify_vmm_peer_pair(int from, int to);
+
+/// True iff ordered pair `from -> to` has verified per-allocation CUDA VMM peer access available (cached after probe).
+bool can_access_peer_vmm(int from, int to);
+
+/// Best verified peer access mode for `from -> to`: prefers `PeerVmm` when supported and verified, falling back to
+/// `Legacy` (`cudaDeviceEnablePeerAccess`), or `None` if neither is available.
+PeerAccessMode peer_access_mode(int from, int to);
 
 /// True iff ordered pair `from -> to` has verified peer access available. Returns false immediately for `from == to`,
 /// negative device indices, or when the pair previously failed verification. For an untested
