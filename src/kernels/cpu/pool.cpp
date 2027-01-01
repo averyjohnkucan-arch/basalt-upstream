@@ -773,13 +773,29 @@ bool ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jo
     if (!f.sparse_down && n_groups_ > 0) {
         // each group's share of the rows in its own list, the same parts per expert in each
         const int G = n_groups_;
-        group_gu_parts_ = (std::min)((int) f.n_ff / G, (std::max)(1, (fused_gu_parts_ + G - 1) / G));
-        group_d_parts_ = (std::min)((int) f.n_embd / G, (std::max)(1, (fused_d_parts_ + G - 1) / G));
-        group_tail_ = (std::max)(1, fused_tail_ / G);
+        const int group_threads = (std::max)(1, fused_tail_ / G);
+        if (n <= 4) {
+            const int gu_rows = (int) f.n_ff / G;
+            const int d_rows = (int) f.n_embd / G;
+            const int gu_gran = (std::max)(fused_gu_gran_, 32);
+            const int d_gran = (std::max)(fused_d_gran_, 32);
+            group_gu_parts_ = (std::max)(1, (std::min)(gu_rows, wave_balanced_parts(gu_rows, gu_gran, n, group_threads)));
+            group_d_parts_ = (std::max)(1, (std::min)(d_rows, wave_balanced_parts(d_rows, d_gran, n, group_threads)));
+            group_tail_ = 0;
+        } else {
+            group_gu_parts_ = (std::min)((int) f.n_ff / G, (std::max)(1, (fused_gu_parts_ + G - 1) / G));
+            group_d_parts_ = (std::min)((int) f.n_embd / G, (std::max)(1, (fused_d_parts_ + G - 1) / G));
+            group_tail_ = group_threads;
+        }
         if (f.down_sectors) {
             // Equal spans keep the last down tasks from sharing the same input lines.
             group_tail_ = 0;
             group_d_parts_ = (std::min)(group_d_parts_, (int) f.n_embd / (G * fused_d_gran_));
+        }
+        if (n * (group_gu_parts_ + group_d_parts_) > 0xffff) {
+            const int cap = (std::max)(2, 0xffff / n);
+            group_gu_parts_ = (std::min)(group_gu_parts_, (std::max)(1, cap / 2));
+            group_d_parts_ = (std::min)(group_d_parts_, (std::max)(1, cap - group_gu_parts_));
         }
         for (int e = 0; e < n; ++e) fused_[(size_t) e].gu_left.store(G * group_gu_parts_, std::memory_order_relaxed);
         const int per = n * (group_gu_parts_ + group_d_parts_);
