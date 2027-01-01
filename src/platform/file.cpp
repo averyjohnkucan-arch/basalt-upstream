@@ -219,6 +219,20 @@ std::string temp_dir() {
     return s.empty() ? std::string(".") : s;
 }
 
+std::string cache_dir() {
+    auto from_env = [](const wchar_t* name, const char* suffix) -> std::string {
+        const wchar_t* v = _wgetenv(name);
+        if (v == nullptr || v[0] == L'\0') return {};
+        std::string s = to_utf8(v);
+        while (s.size() > 3 && (s.back() == '\\' || s.back() == '/')) s.pop_back();
+        if (s.empty()) return {};
+        return s + suffix;
+    };
+    if (std::string d = from_env(L"LOCALAPPDATA", "\\basalt"); !d.empty()) return d;
+    if (std::string d = from_env(L"USERPROFILE", "\\AppData\\Local\\basalt"); !d.empty()) return d;
+    return temp_dir() + "\\basalt";
+}
+
 int64_t pread(int fd, void* dst, size_t n, uint64_t off) {
     if (fd < 0) return -1;   // asking the CRT for a negative descriptor's handle stops the process here
     const bool overlapped = is_overlapped_fd(fd);
@@ -455,6 +469,19 @@ std::string temp_dir() {
     std::string dir = env != nullptr && env[0] == '/' ? env : "/tmp";
     while (dir.size() > 1 && dir.back() == '/') dir.pop_back();
     return dir;
+}
+
+std::string cache_dir() {
+    auto join = [](const char* base, const char* suffix) -> std::string {
+        std::string dir(base);
+        while (dir.size() > 1 && dir.back() == '/') dir.pop_back();
+        return (dir == "/" ? std::string() : dir) + suffix;
+    };
+    if (const char* xdg = std::getenv("XDG_CACHE_HOME"); xdg != nullptr && xdg[0] == '/')
+        return join(xdg, "/basalt");
+    if (const char* home = std::getenv("HOME"); home != nullptr && home[0] == '/')
+        return join(home, "/.cache/basalt");
+    return temp_dir() + "/basalt";
 }
 
 int64_t pread(int fd, void* dst, size_t n, uint64_t off) {

@@ -94,6 +94,10 @@ std::string install_root();
 /// it is an absolute path) or else /tmp on Linux. Never empty; where the OS cannot name one it says ".".
 std::string temp_dir();
 
+/// The per-user cache directory for Basalt, with no trailing separator: %LOCALAPPDATA%\basalt on Windows,
+/// $XDG_CACHE_HOME/basalt (or $HOME/.cache/basalt) on Linux, falling back to `temp_dir() + "/basalt"`. Never empty.
+std::string cache_dir();
+
 /// Reads up to `n` bytes at the absolute offset `off` into `dst`, without moving any file position. Returns the
 /// bytes read (0 at the end of the file), or -1 on failure - Linux sets errno as pread(2) does, Windows reports it
 /// by the return value alone.
