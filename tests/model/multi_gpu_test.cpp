@@ -27,6 +27,7 @@ static int g_fail = 0;
         }                                                                                                \
     } while (0)
 
+static constexpr uint64_t MiB = 1ull << 20;
 static constexpr uint64_t GiB = 1ull << 30;
 
 // an RTX 5090 (main) and an RTX 5060 Ti, as nvidia-smi 0 and 1, with their free memory at start
@@ -544,6 +545,30 @@ int main() {
         one.cards.pop_back();
         CHECK_EQ(gpu_start_line(one), "gpus: RTX 5090 (nvidia-smi 0)");
         CHECK(one.peers().empty() && c.peers() == std::vector<int>({1}));
+    }
+
+    // ---- same-kind total-VRAM tolerance (0.5% of the larger card; zero never matches)
+    {
+        CHECK(gpu_same_kind(24 * GiB, 24 * GiB));
+        CHECK(gpu_same_kind(8 * GiB, 8 * GiB));
+        // minor firmware / ECC / display differences within 0.5% pass symmetrically
+        CHECK(gpu_same_kind(24 * GiB, 24 * GiB - 3 * MiB));
+        CHECK(gpu_same_kind(24 * GiB - 3 * MiB, 24 * GiB));
+        CHECK(gpu_same_kind(24 * GiB, 24 * GiB - 50 * MiB));
+        CHECK(gpu_same_kind(24 * GiB - 50 * MiB, 24 * GiB));
+        // 0.5% boundary on 24 GiB (122.88 MiB) and 8 GiB (40.96 MiB)
+        CHECK(gpu_same_kind(24 * GiB, 24 * GiB - 122 * MiB));
+        CHECK(!gpu_same_kind(24 * GiB, 24 * GiB - 123 * MiB));
+        CHECK(gpu_same_kind(8 * GiB, 8 * GiB - 40 * MiB));
+        CHECK(!gpu_same_kind(8 * GiB, 8 * GiB - 41 * MiB));
+        // distinct card sizes fail
+        CHECK(!gpu_same_kind(24 * GiB, 16 * GiB));
+        CHECK(!gpu_same_kind(16 * GiB, 24 * GiB));
+        CHECK(!gpu_same_kind(32 * GiB, 24 * GiB));
+        // zero never matches
+        CHECK(!gpu_same_kind(0, 0));
+        CHECK(!gpu_same_kind(24 * GiB, 0));
+        CHECK(!gpu_same_kind(0, 24 * GiB));
     }
     if (g_fail) return 1;
     std::printf("multi_gpu_test: ok\n");
