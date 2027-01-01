@@ -544,14 +544,29 @@ bool ExpertTier::open_route(std::string& err) {
         return true;
     }
     const size_t n = (size_t) n_layers_ * n_expert_;
-    if (cudaMalloc((void**) &held_dev_, n * 4) != cudaSuccess || cudaHostAlloc((void**) &held_pin_, n * 4, cudaHostAllocPortable) != cudaSuccess ||
-        cudaMalloc((void**) &route_counts_, 8 * 8) != cudaSuccess || cudaMemset(route_counts_, 0, 8 * 8) != cudaSuccess ||
-        cudaMalloc((void**) &zero_row_, (size_t) s_.n_embd * 4) != cudaSuccess || cudaMemset(zero_row_, 0, (size_t) s_.n_embd * 4) != cudaSuccess ||
-        cudaMemset(held_dev_, 0xff, n * 4) != cudaSuccess || cudaEventCreateWithFlags(&held_ev_, cudaEventDisableTiming) != cudaSuccess) {
+    bool ok = cudaMalloc((void**) &held_dev_, n * 4) == cudaSuccess &&
+              cudaMalloc((void**) &route_counts_, 8 * 8) == cudaSuccess &&
+              cudaMemset(route_counts_, 0, 8 * 8) == cudaSuccess &&
+              cudaMalloc((void**) &zero_row_, (size_t) s_.n_embd * 4) == cudaSuccess &&
+              cudaMemset(zero_row_, 0, (size_t) s_.n_embd * 4) == cudaSuccess &&
+              cudaMemset(held_dev_, 0xff, n * 4) == cudaSuccess;
+    for (int k = 0; ok && k < kTableSlots; ++k) {
+        ok = cudaHostAlloc((void**) &held_pin_[k], n * 4, cudaHostAllocPortable | cudaHostAllocMapped) == cudaSuccess &&
+             cudaEventCreateWithFlags(&held_ev_[k], cudaEventDisableTiming) == cudaSuccess;
+    }
+    if (!ok) {
         cudaGetLastError();
+        for (int k = 0; k < kTableSlots; ++k) {
+            if (held_ev_[k]) { cudaEventDestroy(held_ev_[k]); held_ev_[k] = nullptr; }
+            if (held_pin_[k]) { cudaFreeHost(held_pin_[k]); held_pin_[k] = nullptr; }
+        }
+        if (held_dev_) { cudaFree(held_dev_); held_dev_ = nullptr; }
+        if (route_counts_) { cudaFree(route_counts_); route_counts_ = nullptr; }
+        if (zero_row_) { cudaFree(zero_row_); zero_row_ = nullptr; }
         err = s_.name + ": cannot allocate the lossy routing flags' tables";
         return false;
     }
+    held_ring_.reset();
     held_pub_.assign(n, -1);
     route_tail_skip_ = s_.route_tail_skip;
     route_prior_ = s_.route_prior;
@@ -560,13 +575,19 @@ bool ExpertTier::open_route(std::string& err) {
 
 void ExpertTier::publish_held(cudaStream_t stream) {
     if (held_dev_ == nullptr) return;
-    cudaEventSynchronize(held_ev_);   // the last publish's copies have read the staging
+    // Per-slot event ring (Project Maya 1.2.16, MIT): poll non-blocking first (0 us stall in steady state),
+    // falling back to cudaEventSynchronize only if the slot from kTableSlots updates ago is still in flight.
+    const int slot = held_ring_.acquire(
+        [&](int k) { return cudaEventQuery(held_ev_[k]) == cudaSuccess; },
+        [&](int k) { (void) cudaEventSynchronize(held_ev_[k]); });
+    int32_t* const stage = held_pin_[slot];
     const size_t ne = (size_t) n_expert_;
+    bool copied = false;
     for (int l = 0; l < n_layers_;) {
         // a run of layers that changed goes out in one copy
         const auto changed = [&](int layer) {
             bool c = false;
-            int32_t* pin = held_pin_ + (size_t) layer * ne;
+            int32_t* pin = stage + (size_t) layer * ne;
             int32_t* pub = held_pub_.data() + (size_t) layer * ne;
             for (int e = 0; e < n_expert_; ++e) {
                 const int32_t v = held(layer, e) ? 0 : -1;
@@ -581,10 +602,19 @@ void ExpertTier::publish_held(cudaStream_t stream) {
         }
         int hi = l + 1;
         while (hi < n_layers_ && changed(hi)) ++hi;
-        cudaMemcpyAsync(held_dev_ + (size_t) l * ne, held_pin_ + (size_t) l * ne, (size_t) (hi - l) * ne * 4, cudaMemcpyHostToDevice, stream);
+        if (cudaMemcpyAsync(held_dev_ + (size_t) l * ne, stage + (size_t) l * ne, (size_t) (hi - l) * ne * 4,
+                            cudaMemcpyHostToDevice, stream) == cudaSuccess) {
+            copied = true;
+        }
         l = hi + 1;   // layer hi was checked (and is unchanged, or past the end)
     }
-    cudaEventRecord(held_ev_, stream);
+    if (copied) {
+        if (cudaEventRecord(held_ev_[slot], stream) == cudaSuccess) {
+            held_ring_.commit(slot);
+        } else {
+            (void) cudaStreamSynchronize(stream);
+        }
+    }
 }
 
 kernels::ResidentTabs ExpertTier::held_tabs(int layer) const {

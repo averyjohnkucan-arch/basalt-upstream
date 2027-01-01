@@ -25,6 +25,7 @@
 #include "basalt/platform/mapped_file.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/core/file_reads.hpp"
+#include "basalt/core/table_event_ring.hpp"
 #include "basalt/core/tier_policy.hpp"
 
 #include <cuda_runtime.h>
@@ -446,6 +447,7 @@ private:
         uint64_t in_bytes, out_bytes, out_off = 0, in_off = 0;
         int64_t in_mark = -1;   ///< the second card's mark behind its last piece
         int card = 0;           ///< the second card the slot is on
+        int32_t global_slot = -1; ///< index in peer_owner_ for transactional rollback on failure
         bool upgrade_hint = false; ///< when true, seed last_miss_[out] on landing so main card admits it immediately
     };
     /// Issues what is left of `layer`'s queued copies (>= 0), then up to `pieces` pieces of the others, oldest first:
@@ -875,10 +877,12 @@ private:
     bool await_direct_ssd(cudaStream_t main, std::string& err);
 
     bool held(int layer, int e) const;
+    static constexpr int kTableSlots = 4;    ///< per-slot event ring for table updates (Project Maya 1.2.16, MIT)
     int32_t* held_dev_ = nullptr;            ///< [layer * n_expert + e] 0 when a GPU holds it, else -1 (device)
-    int32_t* held_pin_ = nullptr;            ///< its staging (pinned host)
+    int32_t* held_pin_[kTableSlots] = {};    ///< ring of host-mapped staging buffers
     std::vector<int32_t> held_pub_;          ///< what was published last
-    cudaEvent_t held_ev_ = nullptr;          ///< behind the last publish's copies
+    cudaEvent_t held_ev_[kTableSlots] = {};  ///< per-slot event behind each publish's copies
+    core::TableEventRing<kTableSlots> held_ring_;
     unsigned long long* route_counts_ = nullptr;
     float* zero_row_ = nullptr;
 

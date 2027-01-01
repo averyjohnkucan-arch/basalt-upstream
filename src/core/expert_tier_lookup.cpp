@@ -156,6 +156,14 @@ void ExpertTier::land_all() {
     }
     if (sync_ok && peer_ok) {
         for (const PeerMove& m : peer_moves_) apply(m);
+    } else {
+        // Transactional rollback (Project Maya 1.2.16, MIT): release only pending reservations without publishing.
+        for (auto it = peer_moves_.rbegin(); it != peer_moves_.rend(); ++it) {
+            const PeerMove& m = *it;
+            if (m.place >= 0) free_places_[(size_t) m.layer].push_back(m.place);
+            if (m.global_slot >= 0 && (size_t) m.global_slot < peer_owner_.size())
+                peer_owner_[(size_t) m.global_slot] = m.out;
+        }
     }
     peer_moves_.clear();
 }
