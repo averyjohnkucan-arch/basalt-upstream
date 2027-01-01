@@ -27,6 +27,14 @@ struct MissingSource : basalt::core::ExpertSource {
     }
 };
 
+// Pinned expert without a mapped device alias: must NOT be scheduled for PCIe fetch (no null ptr2).
+struct UnmappedPinnedSource : basalt::core::ExpertSource {
+    const uint8_t* blob(int64_t, int64_t) override { return nullptr; }
+    bool pinned(int64_t, int64_t) const override { return true; }
+    bool pcie_layer(int64_t) const override { return true; }
+    const uint8_t* device_alias(int64_t, int64_t) const override { return nullptr; }
+};
+
 bool job_of_clean(const basalt::core::ExpertDispatch& d) {
     return d.job_of.size() == (size_t) d.n_expert &&
            std::all_of(d.job_of.begin(), d.job_of.end(), [](int16_t j) { return j == -1; });
@@ -102,6 +110,34 @@ int main() {
         d2.src = &src;
         basalt::core::expert_pool_dispatch_multi(d2, xw.data(), ids.data(), kRows + 1, kK, ow.data());
         if (!d2.failed || d2.fail_expert == 5) return fail("one row past the tables is refused");
+    }
+
+    // window 4: a pinned source whose device_alias() is null must not schedule a null PCIe fetch pointer.
+    {
+        UnmappedPinnedSource unmapped;
+        ExpertDispatch d;
+        d.n_expert = kNE;
+        d.layers = 0;
+        d.src = &unmapped;
+        d.pcie_num = 256;
+        std::vector<int32_t> counts(4), start(3), dst(2), tok(2), start2(2);
+        std::vector<unsigned long long> ptr(2), ptr2(2, 0xdeadbeefULL);
+        basalt::core::GpuPlanSink sink;
+        sink.counts = counts.data();
+        sink.start = start.data();
+        sink.dst = dst.data();
+        sink.tok = tok.data();
+        sink.ptr = ptr.data();
+        sink.ptr2 = ptr2.data();
+        sink.start2 = start2.data();
+        sink.staging_cap = 2;
+        sink.cap = 2;
+        d.plan = &sink;
+        const int32_t ids[1] = {2};
+        basalt::core::expert_pool_dispatch_multi(d, x.data(), ids, 1, 1, out.data());
+        if (counts[2] != 0 || d.pcie_experts != 0) return fail("null device_alias scheduled a PCIe fetch");
+        if (!d.failed || d.fail_expert != 2) return fail("unmapped pinned miss should fall back to CPU blob lookup");
+        if (!job_of_clean(d)) return fail("job_of after unmapped pinned miss");
     }
 
     std::puts("expert dispatch: job_of is empty after every exit, a plan without a residency table is a miss, and the tables hold the widest window");
