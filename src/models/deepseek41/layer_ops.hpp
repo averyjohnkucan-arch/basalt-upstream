@@ -162,6 +162,26 @@ public:
     /// routed_and_shared_staged for the rows of a window: each distinct expert runs once over the rows that routed to it.
     virtual bool routed_shared_window(int layer, int n_tokens, const float* weights, float* out, float* shared_out, void* stream,
                                       std::string& err) = 0;
+    /// HOST_FREE all-VRAM layer bypass (adapted from Project Maya 1.2.16, MIT): when every expert of `layer` is
+    /// resident in this single card's VRAM with no peers or routed adapters, refreshes the device blob table on `stream`
+    /// and returns true so the layer can run entirely on-device inside the captured head graph with zero host round-trip.
+    virtual bool prepare_host_free(int layer, int n_tokens, void* stream) {
+        (void) layer; (void) n_tokens; (void) stream;
+        return false;
+    }
+    /// True when `layer`'s routed experts read Q8_1 quantized activations (false for EXL3 FP32 activations).
+    virtual bool needs_q8_act(int layer) const { (void) layer; return true; }
+    /// Device-only Q8_1 quantization of `x` [n_tokens][n_embd] for a HOST_FREE layer (skips D2H host row staging).
+    virtual void stage_rows_device(int n_tokens, const float* x, void* stream) { (void) n_tokens; (void) x; (void) stream; }
+    /// Capturable device-only routed experts + weighted sum with `shared_out` for a HOST_FREE all-VRAM layer.
+    virtual bool routed_host_free(int layer, int n_tokens, const float* x, const int32_t* ids, const float* weights,
+                                  float* out, float* shared_out, void* stream, std::string& err) {
+        (void) layer; (void) n_tokens; (void) x; (void) ids; (void) weights; (void) out; (void) shared_out; (void) stream;
+        err = "deepseek41: host-free routed experts not supported";
+        return false;
+    }
+    /// Accounts for routed expert hits of a HOST_FREE layer in ExpertTier statistics.
+    virtual void record_host_free_routes(int n_tokens) { (void) n_tokens; }
     /// Registers a one-shot host callback fired inside the next routed_shared_window / routed_and_shared_staged once
     /// the GPU, peer, and CPU expert work is in flight and before waiting on peer/CPU joins.
     virtual void set_routed_overlap(bool (*fn)(void*), void* ctx) { (void) fn; (void) ctx; }

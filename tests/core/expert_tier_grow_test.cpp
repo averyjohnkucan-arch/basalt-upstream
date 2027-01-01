@@ -778,6 +778,29 @@ int main() {
         }
     }
 
+    // 10. Per-layer all-VRAM residency query (layer_all_vram) for HOST_FREE decode bypass.
+    {
+        auto spec = make_spec(0, false, "test-layer-all-vram");
+        spec.diag_tier_ram = kExperts;
+        spec.diag_tier_vram = kExperts;
+        core::ExpertTier tier(spec);
+        core::LoadPlan plan;
+        core::Loader loader;
+        const bool open = tier.open({}, h_rows, plan, err) && loader.run(plan, err) && tier.attach(err);
+        CHECK(open);
+        if (open) {
+            CHECK(tier.all_on_main());
+            CHECK(!tier.layer_all_vram(-1));
+            CHECK(!tier.layer_all_vram(kLayers));
+            for (int l = 0; l < kLayers; ++l) CHECK(tier.layer_all_vram(l));
+            tier.lend_all();
+            for (int l = 0; l < kLayers; ++l) CHECK(!tier.layer_all_vram(l));
+            CHECK(tier.reclaim(err, /*restore=*/true));
+            for (int l = 0; l < kLayers; ++l) CHECK(tier.layer_all_vram(l));
+            std::printf("expert_tier_grow_test: layer_all_vram ok\n");
+        }
+    }
+
     cudaFreeHost(h_rows);
     platform::close_fd(fd);
     std::printf("expert_tier_grow_test: %s\n", g_fail ? "FAILED" : "ok");

@@ -324,7 +324,8 @@ private:
     void prepare_row0(int32_t token, int64_t pos);
     bool take_row0(int32_t token, int64_t pos);
     void drop_row0();
-    bool enqueue_head(int il, int64_t pos, int32_t token, void* st, bool with_prev_tail, int T = 1);
+    bool enqueue_head(int il, int64_t pos, int32_t token, void* st, bool with_prev_tail, int T = 1,
+                      bool host_free = false);
     bool enqueue_tail(int il, int64_t pos, void* st, int T = 1);
 
     // Captures `body` once into a graph and launches it; later calls launch the instance.
@@ -363,7 +364,7 @@ private:
     int graph_pause_ = 0;
 
     int graph_row(int T) const { return T - 1; }
-    bool run_head(int il, int64_t pos, int32_t token, bool with_prev_tail, int T = 1);
+    bool run_head(int il, int64_t pos, int32_t token, bool with_prev_tail, int T = 1, bool host_free = false);
     bool run_tail(int il, int64_t pos, int T = 1) {
         return run_graph(tail_g_[((adapter_ >= 0 ? kMaxWindow : 0) + (size_t) graph_row(T)) * g_.n_layers + il],
                          ctxp::graph_use_node_priority(false, T, m_.tiers().reproducible),
