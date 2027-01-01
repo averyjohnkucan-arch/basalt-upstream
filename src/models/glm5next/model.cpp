@@ -292,7 +292,11 @@ model::Result GlmModel::plan(const model::LoadRequest& req, core::LoadPlan& read
 
     // Size the three caches and one session from the pack geometry; the session owns its caches, stream and logits.
     const Geometry& g = geo();
-    const CacheDims dims = cache_dims(g);
+    CacheDims dims = cache_dims(g);
+    if (!req.draft) {
+        dims.n_mla_draft = 0;
+        dims.draft_latent_elems = 0;
+    }
     if (dims.n_kda == 0 && dims.n_mla == 0) {
         return {model::Status::Error, "glm5next: geometry has no KDA or MLA layers"};
     }
@@ -360,6 +364,11 @@ core::ExpertTierSpec GlmModel::tier_spec() const {
     s.claims_per_row = kClaimsPerRow;
     s.victim_half_life = kVictimHalfLife;
     s.admit_margin = kAdmitMargin;
+    uint64_t max_layer_blob = 0;
+    for (const auto& tl : s.layers) max_layer_blob = std::max(max_layer_blob, tl.blob_bytes);
+    if (max_layer_blob > 0)
+        s.fetch_scratch = (int) std::clamp<uint64_t>((80ull << 20) / max_layer_blob, 6ull, 12ull);
+    s.fetch_spill_hits = s.gpus.cards.size() <= 1;
     // A prompt chunk's experts run batched per expert (prompt_moe.hpp), and a second card takes its share of them in
     // buffers of its own, sized for the longest chunk and the widest staged expert.
     if (prompt_moe_usable(pack_)) {
@@ -479,6 +488,8 @@ core::ExpertTierSpec GlmModel::draft_spec() const {
     // the model's own 45 layers compete with for the card, and the RAM tier reads the rest of them anyway: the room
     // the drafter leaves is room the model's tier keeps for the tokens that have to be computed either way.
     s.expert_cache = 2 * g.n_used;
+    s.fetch_scratch = 0;
+    s.fetch_spill_hits = false;
     s.diag_tier_vram = -1;   // the flag that pins expert counts is about the model's layers, not this one
     return s;
 }

@@ -237,41 +237,83 @@ bool GlmForward::mlp(int layer, const float* normed, int T, std::string& err) {
             fetched.ng[0] = ngf;
             if (!tier->await_fetch(session_.stream(), err)) return false;   // the copies the fetch started, now landed
             if (ngf) gpu_share(fetched, ngf, nef, plan_dev_[1]);
+            tier->release_fetch(session_.stream());
         }
         // The experts the peer is fetching into its own scratch slots go behind their copies, on its card.
         if (peer && !peer->run_fetched(err)) return false;
         // The shared expert goes out here, ahead of the sum's wait: the card multiplies it while the pool and the second
         // card finish their rows, and it is added after the routed sum, as before.
         if (t0 == 0 && !shared_rows(layer, normed, T, clamp_shexp, err)) return false;
-        // The sum reads the pool's and the peer's rows too, so it goes out now, behind a word this thread raises once
-        // those landed: the card starts it the moment the last row arrives, not when this thread gets back from
-        // waiting for the writers. JoinWord raises the word on every way out of the block, so the stream never waits
-        // for good. The wait is ">=", not equality: this thread may queue the next block's wait, and raise its word,
-        // while the card is still working through this one, so a word that has moved on has to pass the block behind it.
-        core::JoinWord jw;
-        if (cpu || reading || peer) {
-            jw.word = (uint32_t*) h_join_;
-            jw.value = ++join_seq_;
-            jw.armed = true;
-            kernels::wait_flag_ge((const uint32_t*) d_join_, jw.value, session_.stream());
+        const bool stage_ssd = reading && !peer && tier->can_stage_ssd_reads(tlayer);
+        if (stage_ssd) {
+            (void) cudaStreamQuery(session_.stream());   // hits, fetched experts, and shared expert run while reads land
+            int start[core::ExpertTier::kMaxK + 1];
+            int tok[kMaxSumRows], row[kMaxSumRows];
+            int e = 0;
+            for (int i = 0; i < nu; ++i) {
+                start[i] = e;
+                for (int j = 0; j < use[i].nt; ++j, ++e) {
+                    tok[e] = use[i].tok[j];
+                    row[e] = use[i].row[j];
+                }
+            }
+            start[nu] = e;
+            const auto dispatch_ssd_gpu = [&](const int* gidx, int ng_in, cudaEvent_t ready, std::string& derr) -> bool {
+                if (!ck(cudaStreamWaitEvent(session_.stream(), ready, 0), "landed file experts", derr)) return false;
+                ExpertPlan pl{};
+                int ne = 0;
+                for (int g = 0; g < ng_in; ++g) {
+                    const int i = gidx[g];
+                    pl.ptr[g] = (unsigned long long) lk.dev[i];
+                    pl.start[g] = ne;
+                    for (int j = start[i]; j < start[i + 1]; ++j) {
+                        pl.dst[ne] = row[j];
+                        pl.tok[ne] = tok[j];
+                        rp.p[row[j]] = ex_rows_ + (size_t) row[j] * E;
+                        ++ne;
+                    }
+                }
+                pl.start[ng_in] = ne;
+                pl.ng[0] = ng_in;
+                gpu_share(pl, ng_in, ne, plan_dev_[1]);
+                return true;
+            };
+            if (!tier->finish_reading_hybrid(tlayer, h_x_ + (size_t) t0 * E, lk, start, tok, row, model_.host_rows(),
+                                             session_.stream(), dispatch_ssd_gpu, err))
+                return false;
+            weighted_sum_block(rp, s->rweights + (size_t) t0 * K, nt, K, E, s->ffn_out + (size_t) t0 * E,
+                               session_.stream());
+        } else {
+            // The sum reads the pool's and the peer's rows too, so it goes out now, behind a word this thread raises once
+            // those landed: the card starts it the moment the last row arrives, not when this thread gets back from
+            // waiting for the writers. JoinWord raises the word on every way out of the block, so the stream never waits
+            // for good. The wait is ">=", not equality: this thread may queue the next block's wait, and raise its word,
+            // while the card is still working through this one, so a word that has moved on has to pass the block behind it.
+            core::JoinWord jw;
+            if (cpu || reading || peer) {
+                jw.word = (uint32_t*) h_join_;
+                jw.value = ++join_seq_;
+                jw.armed = true;
+                kernels::wait_flag_ge((const uint32_t*) d_join_, jw.value, session_.stream());
+            }
+            weighted_sum_block(rp, s->rweights + (size_t) t0 * K, nt, K, E, s->ffn_out + (size_t) t0 * E,
+                               session_.stream());
+            // The pool's rows have landed by the time the sum runs, and a place still being read from the pack joins the
+            // pool's share once its read does.
+            if (cpu) tier->finish_cpu();
+            if (reading) {
+                if (!tier->await_reads(err)) return false;
+                tier->start_cpu_window(tlayer, h_x_ + (size_t) t0 * E, lk, use, model_.host_rows(),
+                                       /*reading=*/true);
+                tier->finish_cpu();
+            }
+            // The peer's rows are in the same pinned rows by now: the host waits for the peer the way it waits for the
+            // pool, with both cards still working while it does.
+            bool peer_ok = true;
+            if (peer) peer_ok = peer->finish(nullptr, err);
+            jw.raise();
+            if (!peer_ok) return false;
         }
-        weighted_sum_block(rp, s->rweights + (size_t) t0 * K, nt, K, E, s->ffn_out + (size_t) t0 * E,
-                           session_.stream());
-        // The pool's rows have landed by the time the sum runs, and a place still being read from the pack joins the
-        // pool's share once its read does.
-        if (cpu) tier->finish_cpu();
-        if (reading) {
-            if (!tier->await_reads(err)) return false;
-            tier->start_cpu_window(tlayer, h_x_ + (size_t) t0 * E, lk, use, model_.host_rows(),
-                                   /*reading=*/true);
-            tier->finish_cpu();
-        }
-        // The peer's rows are in the same pinned rows by now: the host waits for the peer the way it waits for the
-        // pool, with both cards still working while it does.
-        bool peer_ok = true;
-        if (peer) peer_ok = peer->finish(nullptr, err);
-        jw.raise();
-        if (!peer_ok) return false;
         if (cpu || reading) tier->promote(tlayer, lk);
         tier->mark_gap(session_.stream());   // the promotions' copies start behind the sum
     }
