@@ -396,6 +396,33 @@ int compact_peer_slots(const PeerBlocks& blocks, const std::vector<std::vector<u
 /// layout. When the bounds cannot hold the total, it holds as much of it as they allow.
 std::vector<int64_t> layer_slots(int64_t per_layer, const std::vector<float>& weights, int64_t lo, int64_t hi);
 
+/// Per-layer input for byte-budgeted slot allocation with a recency-cache floor: `unit_bytes` is the aligned VRAM
+/// footprint of one slot in the layer, `n_expert` is the slot ceiling, `recent_n` is the target dynamic recency-cache
+/// size, and `share[r]` is the descending routing share of the r-th hottest static expert.
+struct LayerSlotSpec {
+    uint64_t unit_bytes = 0;
+    int n_expert = 0;
+    int recent_n = 0;
+    std::vector<double> share;
+};
+
+/// Result of `layer_slots_by_bytes`: `slots[l]` is the total VRAM slots for layer `l`, and `recent[l]` is its
+/// effective recency-cache size after any tight-budget shrink.
+struct LayerSlotPlan {
+    std::vector<int> slots;
+    std::vector<int> recent;
+};
+
+/// Allocates `vram_budget` bytes across layers by marginal static routing share per byte while protecting each layer's
+/// recency cache:
+/// - Reserves a per-layer floor `fit_floor = min(n_expert, recent_n + 2)` (recency set + 1 static + 1 swap spare)
+///   whenever the sum of floors fits in `vram_budget`.
+/// - Prices each additional slot `k` by the marginal routing share of the static expert it actually adds
+///   (`share[k - 1 - recent_n] / unit_bytes` when `k >= recent_n + 2`, else `share[k] / unit_bytes`).
+/// - When `vram_budget` is smaller than the sum of floors, gracefully shrinks `recent[l]` down to
+///   `min(recent_n, max(0, slots[l] - 2))` so every layer with >= 3 slots keeps at least 1 dynamic slot + 1 spare.
+LayerSlotPlan layer_slots_by_bytes(const std::vector<LayerSlotSpec>& layers, uint64_t vram_budget);
+
 /// Misses of a layer go half to the CPU (rounded up) and the rest to the bus; the file-backed ones can only go to the
 /// CPU. Returns how many of the `pinned` misses the bus fetches, given `file` file-backed misses.
 inline int bus_count(int pinned, int file) {
