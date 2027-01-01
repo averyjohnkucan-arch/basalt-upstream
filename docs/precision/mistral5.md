@@ -292,6 +292,19 @@ scored teacher-forced at `ppl_t=16` over all 417 conversations (491,059 assistan
   `1.004689 ± 0.000196`. Rejected on both gates; an independent speed gain alone would not make it
   adoptable without also passing the paired KLD bar.
 
+## Lossy routing flags
+
+`--route-tail-skip [R]` (`1..9`, bare flag `9`) skips off-GPU experts in decode windows (not prompts or MTP drafting). When all off-GPU experts fit in RAM (`file_frac == 0`), it applies the exact `rank >= R` rule (`GREEDY IDENTICAL`). When off-GPU experts spill to disk (`file_frac > 0`), it applies the shared SSD-aware per-token linear and L2 energy budget (`route_ssd_tail_params`, single constant `0.5`).
+
+Measured on Mistral 5 Nano (`95B-A7B MXFP4`, `k=10, 512` experts, `~85.7%` SSD spill, 255 teacher-forced rows against flag-off, cold-SSD `--evict` interleaved ABBA):
+
+| Setting | Mean KLD | p99 KLD | Max KLD | Top-1 | File % | Cold-SSD `prose` tok/s |
+|---|---:|---:|---:|---:|---:|---:|
+| `rank-only skip 9` | 0.4000 | 5.812 | 12.65 | 77.65% | 21.0% | `36.8` |
+| **SSD-aware `skip 9`** | **0.2936 (-27%)** | **3.777 (-35%)** | **11.88** | **82.35%** | **19.7%** | — |
+| **SSD-aware `skip 8`** | **0.3504 (-12.4% vs skip 9)** | **4.616 (-21%)** | **5.60 (-55.7%)** | **77.65%** | **16.7% (-21%)** | **`42.4` (+15.2%)** |
+| **SSD-aware `skip 7`** | **0.4287 (-32% vs rank 7)** | **5.723 (-26%)** | 11.12 | **76.86%** | **13.6%** | — |
+
 ## Reproduce
 
 ```sh
