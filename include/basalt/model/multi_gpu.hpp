@@ -8,6 +8,7 @@
 
 #include "basalt/program/gpu_select.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -108,5 +109,17 @@ std::string gpu_parts_line(const GpuCards& c, const std::vector<std::string>& pa
 
 /// "15.2 GiB".
 std::string gib(uint64_t bytes);
+
+/// Relative total-VRAM tolerance for grouping homogeneous cards (~120 MiB on 24 GiB, ~40 MiB on 8 GiB):
+/// identical cards can report slightly different total VRAM due to ECC, firmware, or display reservations.
+/// Shared budgets must still be sized strictly from min(free_a, free_b).
+constexpr double kSameKindShare = 0.005;
+
+/// True when two total-VRAM byte counts belong to the same card class (within `kSameKindShare` of the larger).
+/// Zero never matches.
+inline bool gpu_same_kind(uint64_t a, uint64_t b) {
+    const uint64_t hi = std::max(a, b), lo = std::min(a, b);
+    return hi > 0 && (double)(hi - lo) <= kSameKindShare * (double)hi;
+}
 
 }  // namespace basalt::model
