@@ -191,6 +191,8 @@ void ExpertTier::begin_token(int n_tokens) {
 }
 
 void ExpertTier::forget_use() {
+    cancel_warm();
+    prefill_acc_.clear();
     prompt_hits_.clear();
     prompt_until_.clear();
     std::fill(looks_.begin(), looks_.end(), (uint16_t) 0);

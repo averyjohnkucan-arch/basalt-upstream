@@ -247,6 +247,10 @@ bool PrefillFfnImpl::routed_dual(int il, int T0, int T1, void* stream, std::stri
     if (!build_plan(T0, h_ids_, h_map_[buf], h_tok_[buf], h_bnd_[buf], pl[0]) ||
         !build_plan(T1, h_ids1_, h_map1_[buf], h_tok1_[buf], h_bnd1_[buf], pl[1]))
         return false;
+    if (tier_) {
+        tier_->record_prefill_routes(il - tier_lo_, h_ids_, T0, K);
+        tier_->record_prefill_routes(il - tier_lo_, h_ids1_, T1, K);
+    }
 
     if (pl[0].tok_n > 0) cudaMemcpyAsync(tok_all_, h_tok_[buf], (size_t) pl[0].tok_n * 4, cudaMemcpyHostToDevice, st);
     cudaMemcpyAsync(map_, h_map_[buf], (size_t) T0 * K * 4, cudaMemcpyHostToDevice, st);

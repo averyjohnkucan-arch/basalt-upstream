@@ -41,6 +41,7 @@ namespace basalt::core {
 ExpertTier::ExpertTier(ExpertTierSpec spec) : s_(std::move(spec)) {}
 
 ExpertTier::~ExpertTier() {
+    cancel_warm();
     const core::OnDevice on(device_);
     if (ram_backing_.joinable()) {   // a start that failed before land_ram()
         ram_backing_stop_ = true;

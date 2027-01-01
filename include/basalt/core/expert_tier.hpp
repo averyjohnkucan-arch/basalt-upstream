@@ -25,6 +25,7 @@
 #include "basalt/platform/mapped_file.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/core/file_reads.hpp"
+#include "basalt/core/prefill_catchup.hpp"
 #include "basalt/core/tier_policy.hpp"
 
 #include <cuda_runtime.h>
@@ -261,6 +262,18 @@ public:
 
     /// The copies under way land: every expert is in its place. A prompt reads the places, so it comes first.
     void settle(bool drain_restore = true);
+    /// Records router picks `[T][k]` for tier-local `layer` during chunked prefill for post-prefill VRAM catch-up and
+    /// tail page-cache warming. Zero-op when frozen or when all experts already fit in VRAM/RAM.
+    void record_prefill_routes(int layer, const int32_t* ids, int T, int k);
+    /// Post-prefill VRAM cache catch-up: folds accumulated prompt routing counts into heat/stamps and runs bounded H2D
+    /// swap rounds (up to `budget_ms`, aborted immediately if `cancel()` fires) promoting each layer's hottest off-VRAM
+    /// RAM-pinned experts into its coldest VRAM slots.
+    void catchup_after_prefill(int budget_ms = kDefaultCatchupBudgetMs, const std::function<bool()>& cancel = {});
+    /// Launches a cancellable background page-cache warmer for the prompt tail's file-only experts when the pack reads
+    /// through the OS page cache (`!reads_.unbuffered()`).
+    void start_tail_warm();
+    /// Cancels and joins any active background tail page-cache warmer.
+    void cancel_warm();
     /// Resident sources without stamping or promoting. All null for a file-only expert.
     struct Source {
         const uint8_t* dev = nullptr;
@@ -888,6 +901,11 @@ private:
     cudaEvent_t held_ev_ = nullptr;          ///< behind the last publish's copies
     unsigned long long* route_counts_ = nullptr;
     float* zero_row_ = nullptr;
+
+    bool can_warm_page_cache() const;
+    PrefillRouteAccumulator prefill_acc_;
+    std::thread warm_thread_;
+    std::atomic<bool> warm_cancel_{false};
 
     core::ExpertMapTally map_;              ///< the expert map's cells, counted from the first expert_pairs()
     int64_t hits_ = 0, cpu_ = 0, ram_hits_ = 0, promoted_ = 0, promoted_home_ = 0, promoted_peer_ = 0, upgraded_peer_ = 0, fetched_ = 0, dropped_ = 0, peer_hits_ = 0, file_hits_ = 0;
