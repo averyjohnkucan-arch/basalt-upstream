@@ -193,6 +193,9 @@ public:
     /// The card the drafter runs on: the head card, or the first one where the split's byte balance leaves the larger
     /// expert slots (context_policy.hpp's choose_drafter_card); 0 without a split.
     int drafter_card() const { return cut_ > 0 ? drafter_card_ : 0; }
+    /// The CUDA device the drafter runs on: card_device(drafter_card()) in split/1-GPU mode, or the auto-selected
+    /// peer/main card in gpu-mode peer (or explicit --diag-drafter-gpu).
+    int drafter_device() const { return drafter_device_ >= 0 ? drafter_device_ : card_device(drafter_card()); }
     /// The sizes the prompt path's workspaces depend on.
     prefillp::Dims prompt_dims() const;
     /// Device bytes of the compressed caches of a full context.
@@ -260,6 +263,7 @@ private:
     model::GpuCards gpus_;                    ///< the cards the load received
     int device_ = 0, cut_ = 0, second_ = -1;  ///< the split: card 1's first layer and its CUDA device (-1: no split)
     int drafter_card_ = 0;                    ///< gpu-mode split: the card the drafter runs on (0 or 1, the head card by default)
+    int drafter_device_ = -1;                 ///< CUDA ordinal the drafter runs on (-1: default card_device(drafter_card()))
     mutable uint64_t split_dsp_head_ = 0;     ///< gpu-mode split: the drafter's bytes on the head card (0: no drafter counted)
     mutable uint64_t split_dsp_card0_ = 0;    ///< ... on card 0, its copy of the output matrix included
     std::vector<uint64_t> split_need_;        ///< the split's bytes on each card, as the cut counted them

@@ -302,8 +302,9 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
             // the batch's first taps on this card's rows wait for the last staging to have read them, and for the
             // last window's taps to have crossed the cut
             if (il == feat_first_on_[(size_t) card]) {
-                if (card == (size_t) drafter_card_) drafter_->after_staging(stream_);
-                else if (split_ && allow_cross_stage) DS_CUDA(cudaStreamWaitEvent(stream_, feat_xfer_ev_on(drafter_card_), 0));
+                if (card == (size_t) drafter_card_ && drafter_dev_ == cs_[card].dev) drafter_->after_staging(stream_);
+                else if (split_ && allow_cross_stage && card != (size_t) drafter_card_)
+                    DS_CUDA(cudaStreamWaitEvent(stream_, feat_xfer_ev_on(drafter_card_), 0));
             }
             if (const int slot = drafter_->feature_slot(il); slot >= 0)
                 for (int i = 0; i < v.n; ++i)
@@ -382,7 +383,7 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
                 drafter_->after_staging(stream_on(drafter_card_));
                 if (!carry_feature_slots(*s, rows(v.n - 1), 1, 0)) return false;
             }
-            if (card == (size_t) drafter_card_ || crossed) {
+            if ((card == (size_t) drafter_card_ || crossed) && drafter_dev_ == cs_[(size_t) drafter_card_].dev) {
                 ToCard dc(*this, drafter_card_);   // stage() runs with the drafter's card current
                 std::string se;
                 DS_CUDA(cudaEventRecord(s->feat_ev_on(drafter_card_), stream_));

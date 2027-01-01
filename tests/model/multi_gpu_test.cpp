@@ -570,6 +570,64 @@ int main() {
         CHECK(!gpu_same_kind(24 * GiB, 0));
         CHECK(!gpu_same_kind(0, 24 * GiB));
     }
+
+    // ---- drafter placement: explicit validation and post-split free-VRAM auto-selection
+    {
+        GpuCards c = two(GpuMode::Peer, 31 * GiB, 24 * GiB);
+        std::string err;
+        // explicit GPU list validation: empty, negative, out-of-range, duplicates rejected before load
+        CHECK(validate_drafter_gpus(c, {}, err).empty() && !err.empty());
+        CHECK(validate_drafter_gpus(c, {-1}, err).empty() && err.find("negative") != std::string::npos);
+        CHECK(validate_drafter_gpus(c, {2}, err).empty() && err.find("selected") != std::string::npos);
+        CHECK(validate_drafter_gpus(c, {0, 0}, err).empty() && err.find("more than once") != std::string::npos);
+        CHECK(validate_drafter_gpus(c, {1, 0}, err) == std::vector<int>({1, 0}) && err.empty());
+        CHECK(validate_drafter_gpus(c, {1}, err) == std::vector<int>({1}) && err.empty());
+
+        // 1-GPU: always stays on card 0 regardless of VRAM numbers; invalid explicit GPU rejected
+        GpuCards solo = two(GpuMode::One, 16 * GiB, 16 * GiB);
+        solo.cards.pop_back();
+        DrafterPlacement dp = choose_drafter_gpu(solo, {10 * GiB}, {4 * GiB});
+        CHECK(dp.error.empty() && dp.card == 0 && dp.device == 0);
+        dp = choose_drafter_gpu(solo, {10 * GiB}, {4 * GiB}, {}, /*explicit_device=*/1);
+        CHECK(!dp.error.empty());
+
+        // 2-card peer: picks peer card 1 when it has more free VRAM after weights/KV
+        dp = choose_drafter_gpu(c, {12 * GiB, 22 * GiB}, {4 * GiB, 5 * GiB}, {1 * GiB, 2 * GiB}, -1, 0);
+        CHECK(dp.error.empty() && dp.card == 1 && dp.device == 1);
+        // keeps card 0 when card 0 has more remaining VRAM after drafter
+        dp = choose_drafter_gpu(c, {20 * GiB, 14 * GiB}, {4 * GiB, 5 * GiB}, {1 * GiB, 2 * GiB}, -1, 0);
+        CHECK(dp.error.empty() && dp.card == 0 && dp.device == 0);
+        // headroom protects peer card from starvation even when its raw free VRAM looks slightly higher
+        dp = choose_drafter_gpu(c, {10 * GiB, 11 * GiB}, {4 * GiB, 5 * GiB}, {1 * GiB, 7 * GiB}, -1, 0);
+        CHECK(dp.error.empty() && dp.card == 0 && dp.device == 0);
+        // exact tie prefers prefer_card (0 for peer, 1 for split head)
+        dp = choose_drafter_gpu(c, {14 * GiB, 15 * GiB}, {4 * GiB, 5 * GiB}, {1 * GiB, 1 * GiB}, -1, 0);
+        CHECK(dp.error.empty() && dp.card == 0);
+        dp = choose_drafter_gpu(c, {14 * GiB, 15 * GiB}, {4 * GiB, 5 * GiB}, {1 * GiB, 1 * GiB}, -1, 1);
+        CHECK(dp.error.empty() && dp.card == 1);
+        // explicit valid device overrides auto-selection; invalid device returns error
+        dp = choose_drafter_gpu(c, {20 * GiB, 10 * GiB}, {4 * GiB, 5 * GiB}, {}, /*explicit_device=*/1, 0);
+        CHECK(dp.error.empty() && dp.card == 1 && dp.device == 1);
+        dp = choose_drafter_gpu(c, {20 * GiB, 10 * GiB}, {4 * GiB, 5 * GiB}, {}, /*explicit_device=*/7, 0);
+        CHECK(!dp.error.empty());
+        // --diag-gpu-same keeps prefer_card unchanged
+        GpuCards same = two(GpuMode::Split, 16 * GiB, 16 * GiB);
+        same.diag_same = true;
+        dp = choose_drafter_gpu(same, {20 * GiB, 5 * GiB}, {4 * GiB, 4 * GiB}, {}, -1, 1);
+        CHECK(dp.error.empty() && dp.card == 1);
+        // 3-card peer: picks card 2 when it has the most remaining free VRAM
+        GpuCards three = c;
+        three.cards.push_back(c.cards[1]);
+        three.cards[2].device = 2;
+        three.cards[2].index = 2;
+        three.cards[2].label = "GPU 2 (RTX 5060 Ti)";
+        dp = choose_drafter_gpu(three, {12 * GiB, 16 * GiB, 28 * GiB}, {4 * GiB, 5 * GiB, 5 * GiB},
+                                {1 * GiB, 2 * GiB, 2 * GiB}, -1, 0);
+        CHECK(dp.error.empty() && dp.card == 2 && dp.device == 2);
+        // fallback to prefer_card when no card meets headroom
+        dp = choose_drafter_gpu(c, {3 * GiB, 3 * GiB}, {4 * GiB, 5 * GiB}, {1 * GiB, 1 * GiB}, -1, 1);
+        CHECK(dp.error.empty() && dp.card == 1);
+    }
     if (g_fail) return 1;
     std::printf("multi_gpu_test: ok\n");
     return 0;

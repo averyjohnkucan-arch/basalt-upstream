@@ -97,6 +97,29 @@ std::string peer_holds_nothing(const GpuCards& c, size_t card, const std::string
 /// hold, and every card reads one layer at least.
 std::vector<int> stage_cuts(const GpuCards& c, int n_layers, int lo);
 
+// ---- drafter placement: choosing or validating the card that hosts a speculative drafter
+
+struct DrafterPlacement {
+    int card = 0;                       ///< index into GpuCards::cards (0 = main card)
+    int device = 0;                     ///< CUDA ordinal of the chosen card
+    std::string error;                  ///< non-empty when refused (out-of-range or duplicate GPU ID)
+};
+
+/// Validates an explicit drafter GPU list of CUDA ordinals against the selected cards in `c`.
+/// Rejects empty lists, negative or out-of-range IDs, and duplicates before load.
+/// Returns resolved card indices into `c.cards`, or empty with `err` set.
+std::vector<int> validate_drafter_gpus(const GpuCards& c, const std::vector<int>& explicit_devices, std::string& err);
+
+/// Selects the best card in `c` to host a speculative drafter (adapted from Project Maya 1.2.16, MIT):
+/// - If `explicit_device >= 0`, validates it against `c.cards` and returns that card (or an error).
+/// - On 1-GPU runs or `--diag-gpu-same`, keeps `prefer_card` (card 0 on 1-GPU) unchanged.
+/// - Otherwise picks the selected card with the most free VRAM remaining after `drafter_bytes[i]` while respecting
+///   `min_headroom[i]`; ties prefer `prefer_card`.
+DrafterPlacement choose_drafter_gpu(const GpuCards& c, const std::vector<uint64_t>& free_after_split,
+                                    const std::vector<uint64_t>& drafter_bytes,
+                                    const std::vector<uint64_t>& min_headroom = {}, int explicit_device = -1,
+                                    int prefer_card = 0);
+
 // ---- the start lines
 
 /// Before the load: "gpus: peer; RTX 5090 (nvidia-smi 0) main, share 0.80; RTX 5060 Ti (nvidia-smi 1) peer, share 0.20

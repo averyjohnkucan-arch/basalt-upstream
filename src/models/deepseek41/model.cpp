@@ -9,6 +9,7 @@
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/peer_experts.hpp"
+#include "basalt/core/peer_experts.hpp"
 #include "basalt/core/tier_policy.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/on_device.hpp"
@@ -578,7 +579,11 @@ std::string DsModel::gpu_report(int card) const {
         return "layers " + std::to_string(lo) + "-" + std::to_string(hi) + (part.empty() ? "" : ", " + part);
     }
     auto* p = peer();
-    return p ? p->peer_report((size_t) card) : std::string();
+    std::string rep = p ? p->peer_report((size_t) card) : std::string();
+    if (!rep.empty() && card > 0 && (size_t) card < gpus_.cards.size() && drafter_device_ >= 0 &&
+        gpus_.cards[(size_t) card].device == drafter_device_)
+        rep += ", drafter";
+    return rep;
 }
 
 model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads,
@@ -677,6 +682,12 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     }
     gpus_ = req.gpus;
     drafter_card_ = 0;
+    drafter_device_ = -1;
+    if (req.drafter_device >= 0 && !req.gpus.cards.empty()) {
+        std::string derr;
+        if (model::validate_drafter_gpus(req.gpus, {req.drafter_device}, derr).empty())
+            return {model::Status::Error, "deepseek41: " + derr};
+    }
     split_dsp_head_ = split_dsp_card0_ = 0;
     split_need_.clear();
     split_room_.clear();
@@ -704,6 +715,56 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
         }
     }
     if (!resolve_context(req.max_context, err)) return {model::Status::Error, err};
+    // In gpu-mode peer (2+ cards, no layer split), auto-place the drafter on the selected card with the most
+    // post-load free VRAM while keeping enough headroom for peer expert staging; 1-GPU stays on device 0.
+    if (cut_ == 0 && req.draft && !pack_.dspark.empty()) {
+        if (req.drafter_device >= 0) {
+            drafter_device_ = req.drafter_device;
+        } else if (gpus_.mode == program::GpuMode::Peer && gpus_.cards.size() > 1 && !gpus_.diag_same) {
+            uint64_t dsp = 0;
+            std::string derr;
+            if (dspark_weight_bytes(pack_, req.draft_experts, req.profile_dir, dsp, derr)) {
+                const uint64_t dsp_main = dsp + kDrafterScratch;
+                const TensorRef* ow = pack_.find("output.weight");
+                const uint64_t dsp_peer = dsp_main + (ow ? ow->bytes : 0);
+                uint64_t one_expert_all = 0;
+                for (const ExpertLayer& el : pack_.experts)
+                    one_expert_all += el.has_per_expert() ? (el.total_bytes(g.n_expert) / (uint64_t) el.expert_bytes.size())
+                                                          : el.blob_bytes;
+                const uint64_t peer_ovh = core::PeerExperts::device_overhead_bytes(g.n_embd, g.n_ff_exp);
+                const size_t nc = gpus_.cards.size();
+                std::vector<uint64_t> free_after(nc, 0), dsp_need(nc, dsp_peer), headroom(nc, 0);
+                dsp_need[0] = dsp_main;
+                headroom[0] = (uint64_t) tiers_.vram_reserve_mib << 20;
+                for (size_t i = 0; i < nc; ++i) {
+                    core::OnDevice here(gpus_.cards[i].device);
+                    uint64_t fb = 0, tb = 0;
+                    std::string why;
+                    if (core::device_memory(-1, fb, tb, why)) free_after[i] = fb;
+                    if (i > 0) {
+                        const uint64_t pres =
+                            (i - 1 < tiers_.peer_reserves_mib.size() ? (uint64_t) tiers_.peer_reserves_mib[i - 1]
+                                                                     : (uint64_t) tiers_.peer_reserve_mib)
+                            << 20;
+                        headroom[i] = pres + peer_ovh + one_expert_all;
+                    }
+                }
+                const model::DrafterPlacement dp =
+                    model::choose_drafter_gpu(gpus_, free_after, dsp_need, headroom, -1, 0);
+                drafter_device_ = dp.device;
+                if (dp.card > 0) {
+                    basalt::log::info("basalt deepseek41", "drafter auto-placed on %s (%.2f GiB beside it, %.2f GiB free)",
+                                      gpus_.cards[(size_t) dp.card].label.c_str(),
+                                      (double) dsp_need[(size_t) dp.card] / (1024.0 * 1024.0 * 1024.0),
+                                      (double) free_after[(size_t) dp.card] / (1024.0 * 1024.0 * 1024.0));
+                }
+            } else {
+                drafter_device_ = device_;
+            }
+        } else {
+            drafter_device_ = device_;
+        }
+    }
     // the first session (the drafter takes its memory with it), then the KV pool and the expert tier, sized from what it
     // leaves, opened by the first session; what those share queues its reads in the start's plan. The slots beside it are
     // made once the tier is placed: the start's placement is the one-slot placement, and their own buffers come out of

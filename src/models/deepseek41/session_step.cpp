@@ -411,8 +411,8 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
         // the window's first taps on this card's rows wait for the last staging to have read them, and for the
         // last window's taps to have crossed the cut
         if (drafter_ && il == feat_first_on_[(size_t) card_run]) {
-            if (card_run == drafter_card_) drafter_->after_staging(stream_);
-            else if (split_) DS_CUDA(cudaStreamWaitEvent(stream_, feat_xfer_ev_on(drafter_card_), 0));
+            if (card_run == drafter_card_ && drafter_dev_ == cs_[(size_t) card_run].dev) drafter_->after_staging(stream_);
+            else if (split_ && card_run != drafter_card_) DS_CUDA(cudaStreamWaitEvent(stream_, feat_xfer_ev_on(drafter_card_), 0));
         }
 
         // Engram
@@ -459,7 +459,7 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
                     drafter_->after_staging(stream_on(drafter_card_));
                     if (!carry_feature_slots(*this, T, 1, 0)) return false;
                 }
-                if (card_run == drafter_card_ || crossed) {
+                if ((card_run == drafter_card_ || crossed) && drafter_dev_ == cs_[(size_t) drafter_card_].dev) {
                     ToCard dc(*this, drafter_card_);   // stage() runs with the drafter's card current
                     std::string se;
                     DS_CUDA(cudaEventRecord(feat_ev_, stream_));

@@ -229,6 +229,7 @@ bool DsModel::split_place(const model::SplitCut& cut, const std::vector<int>& de
     }
     cut_ = cut_l;
     second_ = devices.size() > 1 ? devices[1] : -1;
+    drafter_device_ = req_ && req_->drafter_device >= 0 ? req_->drafter_device : card_device(drafter_card_);
     tier_lo_[0] = 0;
     tier_n_[0] = cut_l;
     tier_lo_[1] = cut_l;

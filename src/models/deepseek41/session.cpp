@@ -7,7 +7,7 @@ namespace basalt::models::deepseek41 {
 Session::~Session() {
     for (int c = 0; c < nc_; ++c) {
         set_card(c);
-        if (drafter_ && c == drafter_card_ && stream_) drafter_->after_staging(stream_);
+        if (drafter_ && c == drafter_card_ && drafter_dev_ == cs_[(size_t) c].dev && stream_) drafter_->after_staging(stream_);
         if (stream_) cudaStreamSynchronize(stream_);
         if (mix_st_) cudaStreamSynchronize(mix_st_);
         if (eng_st_) cudaStreamSynchronize(eng_st_);
@@ -274,7 +274,7 @@ bool Session::init_drafter(std::string& err) {
                       : split_ && drafter_dev_ == cs_[(size_t) 0].dev   ? 0
                                                                         : head_;   // beside neither card: the head's rows
     } else {
-        drafter_dev_ = m_.card_device(drafter_card_);
+        drafter_dev_ = m_.drafter_device();
     }
     core::OnDevice here(drafter_dev_);
     drafter_ = m_.shared_drafter().lock();
