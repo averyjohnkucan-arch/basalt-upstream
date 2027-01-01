@@ -353,4 +353,19 @@ bool ExpertTier::all_on_main() const {
     return true;
 }
 
+bool ExpertTier::layer_all_vram(int layer) const {
+    if (tier_failed_ || layer < 0 || layer >= n_layers_ || n_expert_ <= 0 ||
+        !bulk_pending_.empty() || ext_zero_pending_ || has_deferred_restore())
+        return false;
+    for (const Pending& p : pending_)
+        if (p.layer == layer) return false;
+    for (const Queued& q : queue_)
+        if (q.p.layer == layer) return false;
+    const size_t base = (size_t) layer * (size_t) n_expert_;
+    if (base + (size_t) n_expert_ > res_.size()) return false;
+    for (int e = 0; e < n_expert_; ++e)
+        if (res_[base + (size_t) e] < 0) return false;
+    return true;
+}
+
 }  // namespace basalt::core

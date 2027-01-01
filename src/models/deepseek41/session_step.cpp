@@ -103,7 +103,7 @@ void Session::drop_row0() {
 
 // The layer's work up to the router and the expert inputs' copy to the host, optionally behind the previous
 // layer's tail. Everything here is capturable: positions are read from device memory.
-bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool with_prev_tail, int T) {
+bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool with_prev_tail, int T, bool host_free) {
     const size_t n = (size_t) g_.n_embd;
     if (with_prev_tail && !enqueue_tail(il - 1, pos, st, T)) return false;
     if (with_prev_tail && engram_ahead(il)) {
@@ -181,12 +181,14 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
     hc_pre_rms_norm(x2_, coef_a_, kHcCoef, wf(il, "ffn_norm.weight"), T, (int) n, g_.rms_eps,
                     dump_dir_.empty() ? nullptr : cur_, normed_, st);
     dump("hc_ffn_pre", il, pos, cur_, n * sizeof(float));
-    // the routed experts' rows go out beside the router; the ids follow both
-    {
+    // the routed experts' rows go out beside the router; the ids follow both (HOST_FREE all-VRAM layers skip D2H staging)
+    const bool q8_branch = !host_free || ops_->needs_q8_act(il);
+    if (q8_branch) {
         const kernels::PdlScope pdl_off(false);
         DS_CUDA(cudaEventRecord(row_ev_[0], stream_));
         DS_CUDA(cudaStreamWaitEvent(row_st_, row_ev_[0], 0));
-        if (!ops_->stage_rows(T, normed_, row_st_, err_)) return false;
+        if (host_free) ops_->stage_rows_device(T, normed_, row_st_);
+        else if (!ops_->stage_rows(T, normed_, row_st_, err_)) return false;
         DS_CUDA(cudaEventRecord(row_ev_[1], row_st_));
     }
     route_tokens(m_, il, normed_, wf(il, "exp_probs_b.bias"), T, ra, rlogits_, ids_, rw_, st);
@@ -196,14 +198,15 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
     dump("ffn_moe_logits", il, pos, rlogits_, (size_t) g_.n_expert * sizeof(float));
     dump("ffn_moe_topk", il, pos, ids_, (size_t) g_.n_used * sizeof(int32_t));
     dump("ffn_moe_weights_scaled", il, pos, rw_, (size_t) g_.n_used * sizeof(float));
-    DS_CUDA(cudaStreamWaitEvent(stream_, row_ev_[1], 0));
-    ops_->stage_ids(T, ids_, st);
+    if (q8_branch) DS_CUDA(cudaStreamWaitEvent(stream_, row_ev_[1], 0));
+    if (!host_free) ops_->stage_ids(T, ids_, st);
     // it needs no routing: it runs while the host finds the routed experts' places; coef_f is only read by the tail
     if (fused_) {
         const bool ok = T == 1 ? ops_->shared_expert(il, normed_, sh_out_, st, err_)
                                : ops_->shared_expert_window(il, T, normed_, sh_out_, st, err_);
         if (!ok) return false;
     }
+    if (host_free && !ops_->routed_host_free(il, T, normed_, ids_, rw_, ffn_sum_, sh_out_, st, err_)) return false;
     DS_CUDA(cudaStreamWaitEvent(stream_, mix_ev_[3], 0));
     return true;
 }
@@ -224,11 +227,13 @@ bool Session::enqueue_tail(int il, int64_t pos, void* st, int T) {
     return true;
 }
 
-bool Session::run_head(int il, int64_t pos, int32_t token, bool with_prev_tail, int T) {
-    const size_t set = (size_t) g_.n_layers * 2 * kMaxWindow, at = (lossy_ ? set : 0) + (adapter_ >= 0 ? 2 * set : 0);
+bool Session::run_head(int il, int64_t pos, int32_t token, bool with_prev_tail, int T, bool host_free) {
+    const size_t set = (size_t) g_.n_layers * 2 * kMaxWindow;
+    const size_t mode = host_free ? 2 : (lossy_ ? 1 : 0);
+    const size_t at = mode * set + (adapter_ >= 0 ? 3 * set : 0);
     return run_graph(head_g_[at + (((size_t) graph_row(T) * g_.n_layers) + il) * 2 + (with_prev_tail ? 1 : 0)],
                      ctxp::graph_use_node_priority(true, T, m_.tiers().reproducible),
-                     [&]() { return enqueue_head(il, pos, token, stream_, with_prev_tail, T); });
+                     [&]() { return enqueue_head(il, pos, token, stream_, with_prev_tail, T, host_free); });
 }
 
 // Feeds a short prompt or tail through decode windows without lending the VRAM expert tier.
@@ -416,7 +421,8 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
             if (!ops_->routed_experts_staged(il, normed_, ids_, rw_, moe_out_, st, err_)) return false;
             if (!enqueue_tail(il, pos, st)) return false;
         } else {
-            if (!run_head(il, pos, token, tail_pending, T)) return false;
+            const bool host_free = !lossy_ && ops_->prepare_host_free(il, T, st);
+            if (!run_head(il, pos, token, tail_pending, T, host_free)) return false;
             if (!en.layers.empty() && il == en.layers[efirst_]) engram_ask(false);
             if (il == 0 || (split_ && il == xcut_)) ops_->begin_token(pos, T);
             tail_pending = true;
@@ -484,13 +490,18 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
                 }
                 return true;
             };
-            if (deferred_eng < en.layers.size()) ops_->set_routed_overlap(run_deferred, &def_eng);
-            ops_->set_staged_act(normed_);
-            const bool routed_ok = T == 1 ? ops_->routed_and_shared_staged(il, normed_, ids_, rw_, ffn_sum_, sh_out_, st, err_)
-                                          : ops_->routed_shared_window(il, T, rw_, ffn_sum_, sh_out_, st, err_);
-            ops_->set_routed_overlap(nullptr, nullptr);
-            if (!routed_ok) return def_eng.failed ? fail(err) : false;
-            if (deferred_eng < en.layers.size() && !def_eng.ran && !run_deferred(&def_eng)) return fail(err);
+            if (host_free) {
+                ops_->record_host_free_routes(T);
+                if (deferred_eng < en.layers.size() && !run_deferred(&def_eng)) return fail(err);
+            } else {
+                if (deferred_eng < en.layers.size()) ops_->set_routed_overlap(run_deferred, &def_eng);
+                ops_->set_staged_act(normed_);
+                const bool routed_ok = T == 1 ? ops_->routed_and_shared_staged(il, normed_, ids_, rw_, ffn_sum_, sh_out_, st, err_)
+                                              : ops_->routed_shared_window(il, T, rw_, ffn_sum_, sh_out_, st, err_);
+                ops_->set_routed_overlap(nullptr, nullptr);
+                if (!routed_ok) return def_eng.failed ? fail(err) : false;
+                if (deferred_eng < en.layers.size() && !def_eng.ran && !run_deferred(&def_eng)) return fail(err);
+            }
         }
     }
     if (tail_pending && !run_tail(g_.n_layers - 1, pos, T)) return false;

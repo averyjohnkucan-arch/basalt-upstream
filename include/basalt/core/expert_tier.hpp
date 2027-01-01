@@ -379,6 +379,8 @@ public:
     int64_t file_lookups() const { return file_hits_; }
     /// True when every expert of every layer in this tier currently resides on the main card.
     bool all_on_main() const;
+    /// True when every expert of tier-local `layer` currently resides on the main card with no copies in flight for it.
+    bool layer_all_vram(int layer) const;
     /// The experts only the file holds.
     program::ExpertSpill spill() const;
     /// The tier's pairs (layer-major) with each one's home (core::ExpertHome) and its lookups since the last call (the first

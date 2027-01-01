@@ -131,6 +131,10 @@ struct CardScratch {
     bool ids_read = false;                           // a layer took the mapped ids and has not cleared them yet
     std::vector<cudaGraphExec_t> share_g;            // [layer * (kMaxK + 1) + experts on the card]
     int graph_pause = 0;   // kGraphPause
+    // HOST_FREE all-VRAM layer bypass (Project Maya 1.2.16, MIT): per-layer device blob pointer tables
+    unsigned long long* d_blob_tab = nullptr;        // [tier_layers * n_expert] device blob addresses
+    uint64_t blob_tab_epoch = UINT64_MAX;            // tier_->backing_epoch() last uploaded
+    std::vector<int32_t> blob_tab_res;               // [tier_layers * n_expert] res_ snapshot last uploaded
     ~CardScratch() {
         core::OnDevice here(dev);
         for (cudaGraphExec_t e : share_g)
@@ -297,6 +301,12 @@ public:
     // ops_kernels_routed.cpp
     bool routed_shared_window(int il, int T, const float* w, float* out, float* shared_out, void* stream,
                               std::string& err) override;
+    bool prepare_host_free(int il, int T, void* stream) override;
+    bool needs_q8_act(int il) const override { return !layer_is_exl3(m_.pack().experts[(size_t) il]); }
+    void stage_rows_device(int T, const float* x, void* stream) override;
+    bool routed_host_free(int il, int T, const float* x, const int32_t* ids, const float* w, float* out,
+                          float* shared_out, void* stream, std::string& err) override;
+    void record_host_free_routes(int T) override;
     void set_routed_overlap(bool (*fn)(void*), void* ctx) override {
         overlap_fn_ = fn;
         overlap_ctx_ = ctx;

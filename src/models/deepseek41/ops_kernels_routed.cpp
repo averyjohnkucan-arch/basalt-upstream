@@ -1,5 +1,6 @@
 // src/models/deepseek41/ops_kernels_routed.cpp - KernelOps routed and shared experts: window lookup, id waits and the shared-expert graphs.
 #include "models/deepseek41/ops_kernels_internal.hpp"
+#include "basalt/kernels/expert_plan.hpp"
 
 namespace basalt::models::deepseek41 {
 
@@ -808,6 +809,89 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
     for (int k = 0; k < K; ++k) h_ids_[k] = kIdPending;
     sc_->ids_read = false;
     return overlap_ok;
+}
+
+bool KernelOps::prepare_host_free(int il, int T, void* stream) {
+    if (!tier_ || !tier_->peers().empty() || touched(il, At::ExpertDown)) return false;
+    const int tl = il - tier_lo_;
+    if (!tier_->layer_all_vram(tl)) return false;
+    const ExpertLayer& el = m_.pack().experts[(size_t) il];
+    if (el.has_per_expert()) return false;
+    if (g_.n_expert <= 0 || g_.n_expert > 512 || T <= 0 || T * g_.n_used > kernels::kPlanMaxPairs ||
+        T * g_.n_used > kLookupK)
+        return false;
+    const kernels::NativeExpertLayout L =
+        kernels::native_expert_layout(el.gu_type, el.d_type, g_.n_embd, g_.n_ff_exp);
+    if (L.bytes != el.blob_bytes) return false;
+    const std::vector<int32_t>& res = tier_->residency_table();
+    const size_t n_exp = (size_t) g_.n_expert;
+    const size_t base = (size_t) tl * n_exp;
+    if (base + n_exp > res.size()) return false;
+    kernels::moe_plan_warm(g_.n_expert);
+    if (!sc_->d_blob_tab) {
+        core::OnDevice here(dev_);
+        if (!sc_->alloc((void**) &sc_->d_blob_tab, res.size() * sizeof(unsigned long long))) return false;
+        sc_->blob_tab_res.assign(res.size(), -2);
+        sc_->blob_tab_epoch = UINT64_MAX;
+    }
+    const uint64_t epoch = tier_->backing_epoch();
+    if (sc_->blob_tab_epoch != epoch) {
+        std::fill(sc_->blob_tab_res.begin(), sc_->blob_tab_res.end(), -2);
+        sc_->blob_tab_epoch = epoch;
+    }
+    bool dirty = false;
+    for (size_t e = 0; e < n_exp; ++e) {
+        if (sc_->blob_tab_res[base + e] != res[base + e]) {
+            dirty = true;
+            break;
+        }
+    }
+    if (dirty) {
+        unsigned long long h_tab[512];
+        for (int e = 0; e < g_.n_expert; ++e) {
+            const uint8_t* p = tier_->locate(tl, e).dev;
+            if (!p) return false;
+            h_tab[e] = (unsigned long long) p;
+        }
+        put_words(h_tab, sc_->d_blob_tab + base, g_.n_expert * 2, stream);
+        for (size_t e = 0; e < n_exp; ++e) sc_->blob_tab_res[base + e] = res[base + e];
+    }
+    return true;
+}
+
+void KernelOps::stage_rows_device(int T, const float* x, void* stream) {
+    if (ex_xq_) kernels::quantize_q8_1_rows(x, T, g_.n_embd, ex_xq_, stream);
+}
+
+bool KernelOps::routed_host_free(int il, int T, const float* x, const int32_t* ids, const float* w, float* out,
+                                 float* shared_out, void* stream, std::string& err) {
+    (void) err;
+    const int tl = il - tier_lo_;
+    const ExpertLayer& el = m_.pack().experts[(size_t) il];
+    const int K = g_.n_used, n = g_.n_embd;
+    const int cap_entries = T * K;
+    const int cap_groups = std::min(cap_entries, g_.n_expert);
+    const kernels::NativeExpertLayout L = kernels::native_expert_layout(el.gu_type, el.d_type, n, g_.n_ff_exp);
+    const void* act_buf = layer_is_exl3(el) ? (const void*) x : ex_xq_;
+    auto* dp = static_cast<WindowPlan*>(ex_plan_);
+    const unsigned long long* tab = sc_->d_blob_tab + (size_t) tl * (size_t) g_.n_expert;
+    kernels::moe_plan(ids, T, K, g_.n_expert, tab, dp->ptr, dp->start, dp->ng, dp->dst, dp->tok, stream);
+    kernels::native_expert_grouped_clamped(L, g_.clamp_exp[(size_t) il], dp->ptr, dp->start, dp->ng, dp->dst, dp->tok,
+                                           cap_groups, cap_entries, act_buf, ex_scr_, ex_rows_, stream);
+    if (T == 1) {
+        RowPtrs rp{};
+        for (int k = 0; k < K; ++k) rp.p[k] = ex_rows_ + (size_t) k * n;
+        weighted_sum_row_ptrs(rp, w, K, n, out, stream, shared_out);
+    } else {
+        WindowRowPtrs rp{};
+        for (int r = 0; r < cap_entries; ++r) rp.p[r] = ex_rows_ + (size_t) r * n;
+        weighted_sum_window(rp, w, T, K, n, out, stream, shared_out);
+    }
+    return true;
+}
+
+void KernelOps::record_host_free_routes(int T) {
+    if (tier_) tier_->record_resident_routes((int64_t) T * g_.n_used);
 }
 
 bool KernelOps::shared_impl(int il, int T, const float* x, float* out, void* stream, std::string& err) {
