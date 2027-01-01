@@ -196,8 +196,8 @@ void down_rows(const NativeFmt& f, const IqPlanesLayout& g, const uint8_t* blob,
 
 }  // namespace
 
-void iq_planes_gu_rows(const NativeFmt& f, const uint8_t* blob, uint8_t* planes, bool fill, const void* const* act, int nt,
-                       float* const* ff, int r0, int r1) {
+void iq_planes_gu_rows_avx512(const NativeFmt& f, const uint8_t* blob, uint8_t* planes, bool fill, const void* const* act,
+                              int nt, float* const* ff, int r0, int r1) {
     const IqPlanesLayout g = iq_planes_layout(f);
     switch (f.gu_type) {
         case 19: gu_rows<19>(f, g, blob, planes, fill, act, nt, ff, r0, r1); break;
@@ -207,8 +207,8 @@ void iq_planes_gu_rows(const NativeFmt& f, const uint8_t* blob, uint8_t* planes,
     }
 }
 
-void iq_planes_down_rows(const NativeFmt& f, const uint8_t* blob, uint8_t* planes, bool fill, const void* const* hq, int nt,
-                         float* const* out, int r0, int r1) {
+void iq_planes_down_rows_avx512(const NativeFmt& f, const uint8_t* blob, uint8_t* planes, bool fill, const void* const* hq,
+                                int nt, float* const* out, int r0, int r1) {
     const IqPlanesLayout g = iq_planes_layout(f);
     switch (f.d_type) {
         case 19: down_rows<19>(f, g, blob, planes, fill, hq, nt, out, r0, r1); break;
