@@ -650,7 +650,7 @@ void attn_chunks(const Attn& d, int rows, cudaStream_t st) {
     if (d.dev_grp) {
         a.dev_grp = d.dev_grp;
         const int rg = d.dev_rg > 0 ? d.dev_rg : 1;
-        const dim3 grid((unsigned) rows, (unsigned) chunk_bound(keys), d.first_group ? 1u : (unsigned) d.sh.n_kv);
+        const dim3 grid((unsigned) rows, (unsigned) chunk_bound(keys, d.max_chunks), d.first_group ? 1u : (unsigned) d.sh.n_kv);
         if (rg == kDecRows8) launch<kDecRows8>(a, rows, grid, st);
         else if (rg == kDecRows4) launch<kDecRows4>(a, rows, grid, st);
         else launch<1>(a, rows, grid, st);

@@ -67,7 +67,7 @@ public:
         if (o.route.tail_skip != 0 || o.route.prior != 0.0f) {
             core::ModelFile file;
             std::string err;
-            if (!o.model_path.empty() && file.open(o.model_path, err) && file.load_meta(err)) {
+            if (!o.model.empty() && file.open(o.model, err) && file.load_meta(err)) {
                 const core::Json* kv = file.meta().get("gguf_kv");
                 const core::Json* used = kv ? kv->get("glm5-next.expert_used_count") : nullptr;
                 top_k = used ? (int) used->num() : 0;
