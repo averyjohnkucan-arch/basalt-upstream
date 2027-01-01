@@ -4,6 +4,7 @@
 #include "gu2.cuh"   // the dependent launch
 #include "iq_kernels_down.cuh"
 
+#include "basalt/kernels/cuda_launch.hpp"
 #include "basalt/log.hpp"
 
 #include <cuda_runtime.h>
@@ -32,6 +33,19 @@ void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, c
     if constexpr (!kSplit<TD>) native_down_kernel<TD><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     else if (old_kernels) native_down_kernel<TD><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     else if (!v1 && down_sub8<TD>(L)) {
+        if constexpr (TD == 19 || TD == 29) {
+            const int pb = dep
+                ? cuda_launch::persistent_blocks<native_down_sub8_iq1_persistent_kernel<TD, true>, 256, 0>(
+                      cuda_launch::stream_device(s))
+                : cuda_launch::persistent_blocks<native_down_sub8_iq1_persistent_kernel<TD, false>, 256, 0>(
+                      cuda_launch::stream_device(s));
+            if (pb > 0) {
+                launch_down_kernel(native_down_sub8_iq1_persistent_kernel<TD, true>,
+                                   native_down_sub8_iq1_persistent_kernel<TD, false>,
+                                   dim3((unsigned) pb), s, dep, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                return;
+            }
+        }
         const dim3 g8((unsigned) ((L.n_embd + kDownSub8Rows - 1) / kDownSub8Rows), grid.y);
         if constexpr (TD == 40) {
             if (L.n_ff == 512) {   // 32 calls a row
@@ -50,6 +64,20 @@ void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, c
             launch_down_kernel(native_down_multi_kernel<39, true, 128>, native_down_multi_kernel<39, false, 128>, grid, s, dep, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
         else
             launch_down_kernel(native_down_multi_kernel<39, true>, native_down_multi_kernel<39>, grid, s, dep, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+    }
+    else if constexpr (TD == 19 || TD == 29) {
+        const int pb = dep
+            ? cuda_launch::persistent_blocks<native_down_multi_iq1_persistent_kernel<TD, true>, 256, 0>(
+                  cuda_launch::stream_device(s))
+            : cuda_launch::persistent_blocks<native_down_multi_iq1_persistent_kernel<TD, false>, 256, 0>(
+                  cuda_launch::stream_device(s));
+        if (pb > 0) {
+            launch_down_kernel(native_down_multi_iq1_persistent_kernel<TD, true>,
+                               native_down_multi_iq1_persistent_kernel<TD, false>,
+                               dim3((unsigned) pb), s, dep, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        } else {
+            launch_down_kernel(native_down_multi_kernel<TD, true>, native_down_multi_kernel<TD>, grid, s, dep, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        }
     }
     else launch_down_kernel(native_down_multi_kernel<TD, true>, native_down_multi_kernel<TD>, grid, s, dep, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
 }

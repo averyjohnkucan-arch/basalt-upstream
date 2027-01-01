@@ -6,6 +6,7 @@
 #include "iq_kernels_down.cuh"
 #include "iq_kernels_quant.cuh"
 
+#include "basalt/kernels/cuda_launch.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 
 #include <cuda_runtime.h>
@@ -100,6 +101,26 @@ void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, con
                float* gate, float* up, bool allow_mma, bool rows2 = false, bool mxfp4_cpasync = false) {
     if constexpr (kGu2Q2<TG>) {
         if (allow_mma && g_gu2 && !g_old_kernels && (gu2_usable(L) || gu2_usable(L, 160))) {
+            if constexpr (TG == 19) {
+                const int nbx = (int) ((2 * L.n_ff + GU2_ROWS - 1) / GU2_ROWS);
+                if (gu2_usable(L)) {
+                    const int pb = cuda_launch::persistent_blocks<native_gu2_iq1_persistent_kernel<19, 80>, 256, 0>(
+                        cuda_launch::stream_device(s));
+                    if (pb > 0 && nbx > 0) {
+                        native_gu2_iq1_persistent_kernel<19, 80><<<(unsigned) pb, 256, 0, s>>>(
+                            grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, nbx, pb / nbx, pb % nbx);
+                        return;
+                    }
+                } else {
+                    const int pb = cuda_launch::persistent_blocks<native_gu2_iq1_persistent_kernel<19, 160>, 256, 0>(
+                        cuda_launch::stream_device(s));
+                    if (pb > 0 && nbx > 0) {
+                        native_gu2_iq1_persistent_kernel<19, 160><<<(unsigned) pb, 256, 0, s>>>(
+                            grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, nbx, pb / nbx, pb % nbx);
+                        return;
+                    }
+                }
+            }
             const dim3 g2((unsigned) ((2 * L.n_ff + GU2_ROWS - 1) / GU2_ROWS), grid.y);
             if (gu2_usable(L)) native_gu2_kernel<TG><<<g2, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
             else native_gu2_kernel<TG, TG, 160><<<g2, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
@@ -151,6 +172,16 @@ void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, con
     }
     if constexpr (!kSplit<TG>) native_gu_kernel<TG><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
     else if (g_old_kernels) native_gu_kernel<TG><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+    else if constexpr (TG == 19 || TG == 29) {
+        const int pb = cuda_launch::persistent_blocks<native_gu_multi_iq1_persistent_kernel<TG>, 256, 0>(
+            cuda_launch::stream_device(s));
+        if (pb > 0) {
+            native_gu_multi_iq1_persistent_kernel<TG><<<(unsigned) pb, 256, 0, s>>>(
+                grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+        } else {
+            native_gu_multi_kernel<TG><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+        }
+    }
     else native_gu_multi_kernel<TG><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
 }
 
