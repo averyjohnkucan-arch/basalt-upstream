@@ -41,6 +41,19 @@ int main() {
     check(vram_reserve_line(resolve_vram_reserve(true, 500, 1024, 0)) == "500 MiB (--vram-reserve-mib)", "log line, given");
     check(vram_reserve_line(resolve_vram_reserve(false, 0, 1024, 0)) == "1024 MiB (the model's default)", "log line, default");
     check(vram_reserve_line(resolve_vram_reserve(true, 0, 1024, 128)).find("raised to it") != std::string::npos, "log line, raised");
+    // self-calibrated post-plan headroom: applied when unset, opted out when --vram-reserve-mib is given
+    {
+        const VramReserve r = resolve_vram_reserve(false, 0, 700, 128, 256);
+        check(r.mib == 956 && r.late_mib == 256 && r.how == How::Default, "unset + saved late headroom: added");
+        check(vram_reserve_line(r).find("measured post-plan allocations: +256 MiB") != std::string::npos,
+              "log line names measured post-plan allocations");
+    }
+    {
+        const VramReserve r = resolve_vram_reserve(true, 500, 700, 128, 256);
+        check(r.mib == 500 && r.late_mib == 0 && r.how == How::Given, "explicit --vram-reserve-mib opts out of late headroom");
+        check(vram_reserve_line(r).find("measured post-plan allocations") == std::string::npos,
+              "opt-out log line omits measured post-plan allocations");
+    }
     const std::string reserve = "With --expert-cache auto, try raising --vram-reserve-mib";
     check(low_vram_advice(0) == reserve && low_vram_advice(1) == reserve, "solo and pooled single slot: reserve advice only");
     check(low_vram_advice(2) == "With 2 slots loaded, try --max-running 1 first. " + reserve, "two slots: suggest one first");
