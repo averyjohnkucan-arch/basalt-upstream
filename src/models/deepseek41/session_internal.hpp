@@ -292,7 +292,8 @@ private:
     void forget_tier_use();
     void detach_short_prompt();
     void release_short_prompt();
-    void close_prompt_path(bool reset_prompt = true);
+    void close_prompt_path(bool reset_prompt = true, bool run_catchup = false,
+                           const std::function<bool()>& cancel = {});
     void tap_features();
     bool flush_features(int64_t upto, std::string& err);
     // session_decode.cpp

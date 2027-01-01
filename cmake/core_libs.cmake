@@ -274,7 +274,8 @@ add_library(expert_tier STATIC src/core/expert_tier.cpp src/core/expert_tier_dir
   src/core/expert_tier_lend.cpp src/core/expert_tier_lookup.cpp src/core/expert_tier_cpu.cpp src/core/ready_experts.cpp src/core/expert_tier_peer.cpp
   src/core/expert_tier_places.cpp src/core/expert_tier_plan.cpp src/core/expert_tier_promo_stage.cpp
   src/core/expert_tier_ram.cpp src/core/expert_tier_restore.cpp src/core/expert_tier_share.cpp
-  src/core/expert_tier_shared_ram.cpp src/core/expert_tier_split.cpp src/core/ram_classes.cpp
+  src/core/expert_tier_shared_ram.cpp src/core/expert_tier_split.cpp src/core/expert_tier_catchup.cpp
+  src/core/ram_classes.cpp
   src/core/tier_reports.cpp)
 target_include_directories(expert_tier PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})
 target_link_libraries(expert_tier PUBLIC model tiers peer_share mmq core kernels kernels_cpu platform ${_gpu_runtime_target})
@@ -337,6 +338,13 @@ if(BUILD_TESTING)
   basalt_embed_manifest(deferred_restore_test)
   basalt_cpu_test(NAME deferred_restore_test COMMAND deferred_restore_test)
   set_tests_properties(deferred_restore_test PROPERTIES TIMEOUT 60)
+
+  add_executable(prefill_catchup_test tests/core/prefill_catchup_test.cpp)
+  target_include_directories(prefill_catchup_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(prefill_catchup_test PRIVATE platform Threads::Threads warnings)
+  basalt_embed_manifest(prefill_catchup_test)
+  basalt_cpu_test(NAME prefill_catchup_test COMMAND prefill_catchup_test)
+  set_tests_properties(prefill_catchup_test PROPERTIES TIMEOUT 60)
 
   add_executable(host_registration_test tests/core/host_registration_test.cpp)
   target_link_libraries(host_registration_test PRIVATE tiers)

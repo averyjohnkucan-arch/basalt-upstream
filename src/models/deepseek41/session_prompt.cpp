@@ -74,7 +74,8 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             kv_valid_ = (int64_t) hist_.size();
             if (prefill_->left_rows()) whole_from_ = prefillp::whole_from(r.pos + r.n_tokens + r.rows_after, kWindow);
             if (!r.more) {
-                close_prompt_path();
+                const bool do_catchup = !r.between && !(r.stop && r.stop());
+                close_prompt_path(/*reset_prompt=*/true, do_catchup, r.stop);
             } else if (r.between) {   // the windows run on the whole tier between the chunks
                 reopen_plan_ = plan_tokens;
                 close_prompt_path(/*reset_prompt=*/false);
@@ -474,6 +475,7 @@ model::Result Session::prompt_failed(const std::string& err, model::Status statu
         core::OnDevice here(cs_[(size_t) c].dev);
         core::ExpertTier* t = op_[(size_t) c]->expert_tier(e);
         if (!t) continue;
+        t->cancel_warm();
         if (!t->reclaim(e)) basalt::log::warn("basalt deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
         t->grow_start();
     }
@@ -548,7 +550,7 @@ void Session::release_short_prompt() {
 }
 
 // A short read's workspaces stay for the next one: the tier planned for them.
-void Session::close_prompt_path(bool reset_prompt) {
+void Session::close_prompt_path(bool reset_prompt, bool run_catchup, const std::function<bool()>& cancel) {
     if (reset_prompt) in_prompt_ = false;
     std::string e;
     core::ExpertTier* t = ops_->expert_tier(e);
@@ -557,6 +559,16 @@ void Session::close_prompt_path(bool reset_prompt) {
         if (prefill_) prefill_->close_split_shares();
         for (int c = 0; c < nc_; ++c) {
             if (core::ExpertTier* tc = op_[(size_t) c]->expert_tier(e)) tc->release_peer_reduce();
+        }
+        if (run_catchup) {
+            for (int c = 0; c < nc_; ++c) {
+                core::OnDevice here(cs_[(size_t) c].dev);
+                cudaStreamSynchronize(stream_on(c));
+                if (core::ExpertTier* tc = op_[(size_t) c]->expert_tier(e)) {
+                    tc->catchup_after_prefill(core::kDefaultCatchupBudgetMs, cancel);
+                    tc->start_tail_warm();
+                }
+            }
         }
         return;
     }
@@ -584,6 +596,15 @@ void Session::close_prompt_path(bool reset_prompt) {
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);
         if (core::ExpertTier* tc = op_[(size_t) c]->expert_tier(e)) tc->grow_finish();
+    }
+    if (run_catchup) {
+        for (int c = 0; c < nc_; ++c) {
+            core::OnDevice here(cs_[(size_t) c].dev);
+            if (core::ExpertTier* tc = op_[(size_t) c]->expert_tier(e)) {
+                tc->catchup_after_prefill(core::kDefaultCatchupBudgetMs, cancel);
+                tc->start_tail_warm();
+            }
+        }
     }
 }
 
