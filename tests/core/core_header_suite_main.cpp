@@ -6,6 +6,7 @@ int run_draft_cum_test();
 int run_host_vmm_limit_test();
 int run_resident_pack_room_test();
 int run_route_ssd_tail_test();
+int run_table_event_ring_test();
 
 int main(int argc, char** argv) {
     return basalt::test::run_suite("core_header", {
@@ -15,5 +16,6 @@ int main(int argc, char** argv) {
         {"host_vmm_limit", run_host_vmm_limit_test},
         {"resident_pack_room", run_resident_pack_room_test},
         {"route_ssd_tail", run_route_ssd_tail_test},
+        {"table_event_ring", run_table_event_ring_test},
     }, argc, argv);
 }

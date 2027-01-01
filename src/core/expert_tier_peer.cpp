@@ -274,6 +274,7 @@ bool ExpertTier::move_to_peer(int layer, int e, const uint8_t* src) {
     const int32_t local = peer_local_of(layer, rank);
     peer_moves_.push_back({layer, e, out_e, local, place, place_ptr(layer, place), src, in_bytes, out_bytes});
     peer_moves_.back().card = peer_card_of(layer, rank);
+    peer_moves_.back().global_slot = slot;
     peer_owner_[(size_t) slot] = e;
     ++promoted_;
     ++promoted_peer_;
@@ -313,6 +314,7 @@ void ExpertTier::rebalance_peer(int layer, const int32_t* ids, int k) {
     peer_moves_.push_back({layer, hot_m, out_e, local, place, place_ptr(layer, place), ram_ptr(layer, hot_m),
                            slot_stride, slot_stride});
     peer_moves_.back().card = peer_card_of(layer, rank);
+    peer_moves_.back().global_slot = slot;
     peer_owner_[(size_t) slot] = hot_m;
     ema_main_[(size_t) layer] = std::max(0.0f, ema_main_[(size_t) layer] - 1.0f);
     ema_peer_[(size_t) layer] += 1.0f;
@@ -399,6 +401,7 @@ void ExpertTier::upgrade_peer_to_main(int layer, const int32_t*, int) {
     const int32_t local = peer_local_of(layer, rank);
     PeerMove mv{layer, rep_e, best_e, local, place, place_ptr(layer, place), ram_ptr(layer, rep_e), in_bytes, out_bytes};
     mv.card = peer_card_of(layer, rank);
+    mv.global_slot = best_slot;
     mv.upgrade_hint = true;
     peer_moves_.push_back(mv);
     peer_owner_[(size_t) best_slot] = rep_e;

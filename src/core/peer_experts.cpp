@@ -5,6 +5,7 @@
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/peer_experts.hpp"
+#include "basalt/core/table_event_ring.hpp"
 #include "basalt/core/window_clock.hpp"
 #include "basalt/platform/clock.hpp"
 
@@ -529,7 +530,16 @@ bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, 
     if (fsrc_ != nullptr) {
         // exclusive: a victim without a RAM place is copied into a free one first (it stays resident and computing
         // meanwhile); one that has a place already (a slot reassigned from the primary) needs no copy.  Either way
-        // the slot is refilled at apply_pending, once the copy has landed
+        // the slot is refilled at apply_pending, once the copy has landed.
+        // Transactional swap batch (Project Maya 1.2.16, MIT): publish to evicting_ only after all copies and the
+        // completion event succeed; on failure release only the pending spare reservations.
+        SwapTransaction<Evict> tx;
+        auto rollback_tx = [&]() {
+            (void) cudaStreamSynchronize(refill_);
+            tx.rollback([&](const Evict& x) {
+                if (x.off != kHasPlace) fsrc_->spare_return(x.layer, x.off);
+            });
+        };
         for (const Swap& s : swaps) {
             const int32_t slot = res_[(size_t) (s.layer * n_expert_ + s.out)];
             if (slot < 0 || !fsrc_->has_resident(s.layer, s.in)) continue;
@@ -540,12 +550,19 @@ bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, 
                 if (!ck(cudaMemcpyAsync(dst, cache_.device_slot(slot), (size_t) lay.blob_bytes(s.layer),
                                         cudaMemcpyDeviceToHost, refill_), "evict", err)) {
                     fsrc_->spare_return(s.layer, off);
+                    rollback_tx();
                     return false;
                 }
             }
-            evicting_.push_back({s.layer, s.in, s.out, slot, off});
+            tx.reserve({s.layer, s.in, s.out, slot, off});
         }
-        return evicting_.empty() || ck(cudaEventRecord(evict_ev_, refill_), "evict event", err);
+        if (tx.empty()) return true;
+        if (!ck(cudaEventRecord(evict_ev_, refill_), "evict event", err)) {
+            rollback_tx();
+            return false;
+        }
+        tx.commit([&](const Evict& x) { evicting_.push_back(x); });
+        return true;
     }
     for (const Swap& s : swaps) {
         const size_t in = (size_t) (s.layer * n_expert_ + s.in), out = (size_t) (s.layer * n_expert_ + s.out);
@@ -794,16 +811,21 @@ bool PeerExperts::issue_pending(bool wait) {
             continue;
         }
         const uint8_t* b = src_->blob(x.layer, x.in);
-        if (!placed && !fsrc_->spare_land(x.layer, x.out, x.off)) {
+        if (!placed && fsrc_->has_resident(x.layer, x.out)) {
             fsrc_->spare_return(x.layer, x.off);   // the victim got a place meanwhile: try again next round
             continue;
         }
         if (b == nullptr ||
             cudaMemcpyAsync(cache_.device_slot(x.slot), b, (size_t) lay.blob_size(x.layer, x.in), cudaMemcpyHostToDevice,
                             refill_) != cudaSuccess) {
+            (void) cudaGetLastError();
+            if (!placed) fsrc_->spare_return(x.layer, x.off);
             basalt::log::warn("basalt", "peer experts: an exclusive swap failed (layer %d, expert %d)", (int) x.layer,
                          (int) x.in);
             continue;
+        }
+        if (!placed && !fsrc_->spare_land(x.layer, x.out, x.off)) {
+            fsrc_->spare_return(x.layer, x.off);
         }
         res_[(size_t) (x.layer * n_expert_ + x.out)] = kNotResident;
         pending_.emplace_back((int32_t) (x.layer * n_expert_ + x.in), x.slot);

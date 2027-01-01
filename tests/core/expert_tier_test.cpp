@@ -740,6 +740,72 @@ int main() {
         }
     }
     if (core::vmm::supported() && !check_take_back_log(path, fd, data, blob)) ++g_fail;
+
+    // Per-slot event ring wraparound for publish_held() (kTableSlots = 4): publish across > 3 full wraps
+    // with residency mutations and verify the device table matches locate() after stream sync.
+    {
+        core::ExpertTierSpec sp;
+        sp.area = "basalt test";
+        sp.name = "test-held-ring";
+        sp.n_layers = kLayers;
+        sp.n_expert = kExperts;
+        sp.top_k = 1;
+        sp.n_embd = sp.n_ff = kDim;
+        for (int l = 0; l < kLayers; ++l)
+            sp.layers.push_back({kQ4K, kQ4K, (uint64_t) l * kExperts * blob, blob, 0.f});
+        sp.path = path;
+        sp.fd = fd;
+        sp.range = core::FileRange(path, 0, data.size());
+        sp.diag_tier_ram = kExperts;
+        sp.diag_tier_vram = kSlots;
+        sp.admit_uses = 1;
+        sp.route_tail_skip = 1;
+        auto tier_p = std::make_unique<core::ExpertTier>(sp);
+        auto& tier = *tier_p;
+        float* h_rows = nullptr;
+        CHECK(cudaHostAlloc((void**) &h_rows, 16 * kDim * sizeof(float), cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess);
+        cudaStream_t st = nullptr;
+        CHECK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess);
+        core::LoadPlan pl;
+        core::ExpertTier::Reserve rv;
+        std::string err;
+        bool ok = tier.open(rv, h_rows, pl, err) && load_tier(tier, pl, err);
+        CHECK(ok);
+        if (ok) {
+            CHECK(tier.route_lossy());
+            // Run 14 windows (> 3 wraps of kTableSlots = 4) publishing back-to-back on `st` without host syncs.
+            for (int w = 0; w < 14; ++w) {
+                tier.begin_token(1);
+                tier.publish_held(st);
+                for (int l = 0; l < kLayers; ++l) {
+                    const int32_t id = (kSlots + w * 2 + l) % kExperts;
+                    core::ExpertTier::Lookup lk;
+                    CHECK(tier.lookup(l, &id, 1, lk, err));
+                    tier.promote(l, lk);
+                    tier.pump(-1, core::ExpertTier::kAllPieces);
+                }
+            }
+            tier.settle();
+            tier.publish_held(st);
+            CHECK(cudaStreamSynchronize(st) == cudaSuccess);
+            std::vector<int32_t> dev_tab((size_t) kExperts);
+            for (int l = 0; l < kLayers; ++l) {
+                const auto tabs = tier.held_tabs(l);
+                CHECK(tabs.n == 1 && tabs.t[0] != nullptr);
+                if (tabs.n == 1 && tabs.t[0] != nullptr) {
+                    CHECK(cudaMemcpy(dev_tab.data(), tabs.t[0], (size_t) kExperts * sizeof(int32_t), cudaMemcpyDeviceToHost) == cudaSuccess);
+                    for (int e = 0; e < kExperts; ++e) {
+                        const bool is_held = tier.locate(l, e).dev != nullptr;
+                        CHECK(dev_tab[(size_t) e] == (is_held ? 0 : -1));
+                    }
+                }
+            }
+            std::printf("expert_tier_test: publish_held event ring wraparound ok\n");
+        }
+        if (st) cudaStreamDestroy(st);
+        if (h_rows) cudaFreeHost(h_rows);
+    }
+
     platform::close_fd(fd);
     std::printf("expert_tier_test: %s\n", g_fail ? "FAILED" : "ok");
     return g_fail ? 1 : 0;

@@ -385,7 +385,8 @@ if(BUILD_TESTING)
     tests/core/host_vmm_limit_test.cpp
     tests/core/cell_copy_layout_test.cpp
     tests/core/resident_pack_room_test.cpp
-    tests/core/route_ssd_tail_test.cpp)
+    tests/core/route_ssd_tail_test.cpp
+    tests/core/table_event_ring_test.cpp)
   target_link_libraries(core_header_tests PRIVATE core_host)
   basalt_cpu_test(NAME core_header_tests COMMAND core_header_tests)
   add_executable(conversation_memory_test tests/core/conversation_memory_test.cpp)

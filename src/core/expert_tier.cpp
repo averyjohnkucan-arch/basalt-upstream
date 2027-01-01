@@ -84,12 +84,14 @@ ExpertTier::~ExpertTier() {
         shared_held_ = false;
     }
     platform::free_aligned(act_);
-    if (held_ev_) {
-        cudaEventSynchronize(held_ev_);
-        cudaEventDestroy(held_ev_);
+    held_ring_.drain([&](int k) {
+        if (held_ev_[k]) (void) cudaEventSynchronize(held_ev_[k]);
+    });
+    for (int k = 0; k < kTableSlots; ++k) {
+        if (held_ev_[k]) cudaEventDestroy(held_ev_[k]);
+        cudaFreeHost(held_pin_[k]);
     }
     cudaFree(held_dev_);
-    cudaFreeHost(held_pin_);
     cudaFree(route_counts_);
     cudaFree(zero_row_);
 }
