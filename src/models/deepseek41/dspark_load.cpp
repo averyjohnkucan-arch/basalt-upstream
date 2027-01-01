@@ -251,7 +251,7 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
     }
     const TensorInfo *t1 = find("markov_w1.weight"), *t2 = find("markov_w2.weight");
     if (!t1 || !t2) return false;
-    if (t1->type != 30 || t2->type != 30 || t1->shape[0] != kMarkovR) {
+    if (t1->type != 30 || t2->type != 30 || t1->shape[0] != kMarkovR || t2->shape[0] != kMarkovR) {
         err = "dspark: the Markov tables are not bf16 rank-256";
         return false;
     }
@@ -275,9 +275,21 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
         w1 = static_cast<const uint16_t*>(w1_tbl.dev);
         reads->add(it);
     }
-    if (!upload_t(*t2, bytes_of(*t2), (void**) &w2)) {
-        err = "dspark: out of device memory (Markov tables)";
-        return false;
+    {
+        const size_t w2_in = bytes_of(*t2);
+        const size_t w2_q8 = (size_t) core::conv_out_bytes(core::Conv::Bf16ToQ8_0, w2_in);
+        if (w2_q8 == 0 || !alloc((void**) &w2, w2_q8)) {
+            err = "dspark: out of device memory (Markov tables)";
+            return false;
+        }
+        core::LoadItem it;
+        it.file = file;
+        it.off = section.offset + g->data_start() + t2->offset;
+        it.bytes = w2_in;
+        it.dev = w2;
+        it.device = dev;
+        it.conv = core::Conv::Bf16ToQ8_0;
+        reads->add(it);
     }
 
     // the main model's output matrix (the drafter has none of its own): read in place on the card that runs the

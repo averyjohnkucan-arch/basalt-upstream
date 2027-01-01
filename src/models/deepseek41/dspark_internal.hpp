@@ -44,6 +44,7 @@ constexpr int kExperts = kDsparkExperts;
 constexpr int kUsed = 3;
 constexpr int kFF = 2304;
 constexpr int kMarkovR = 256;
+constexpr int kMarkovQ8RowBytes = (kMarkovR / 32) * 34;
 constexpr int kInjectRows = 8;       // rows of one inject launch, and of a staged verify window
 constexpr float kEps = 1e-20f;
 constexpr int kMxfp4 = 39;
@@ -92,7 +93,7 @@ struct DsparkDrafter::Impl {
     float *enc_norm = nullptr, *out_norm = nullptr, *conf_w = nullptr;
     uint16_t* h_w1 = nullptr;         // pinned mapped host BF16 markov_w1 (freed in ~Impl)
     const uint16_t* w1 = nullptr;     // device pointer for markov_w1 (mapped host or VRAM fallback)
-    uint16_t* w2 = nullptr;
+    uint8_t* w2 = nullptr;            // Q8_0 markov_w2 [V][kMarkovQ8RowBytes]
     float* freq = nullptr;
     RopeTable rope;
     std::vector<float> mask_emb;

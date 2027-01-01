@@ -3,6 +3,7 @@
 
 #include "basalt/core/device_copy.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/models/deepseek41/kernels.hpp"
 #include "models/deepseek41/dspark.hpp"
@@ -25,7 +26,10 @@ using dstest::Dev;
 
 namespace dspark_parity_detail {
 
-void dspark_parity_batch(std::mt19937& rng, std::normal_distribution<float>& nd, cudaEvent_t e0, cudaEvent_t e1, const dstest::Dev<uint8_t>& dg, const dstest::Dev<uint8_t>& du, const dstest::Dev<uint8_t>& dd, cudaStream_t qs, int kV, const dstest::Dev<uint16_t>& dw2, const dstest::Dev<float>& dcw) {
+void dspark_parity_batch(std::mt19937& rng, std::normal_distribution<float>& nd, cudaEvent_t e0, cudaEvent_t e1,
+                         const dstest::Dev<uint8_t>& dg, const dstest::Dev<uint8_t>& du,
+                         const dstest::Dev<uint8_t>& dd, cudaStream_t qs, int kV, const dstest::Dev<uint16_t>& dw2,
+                         const dstest::Dev<uint8_t>& dw2_q8, const dstest::Dev<float>& dcw) {
     constexpr int kS = kDsparkMaxBatchSlots;
     constexpr int kMetaStride = 4 * kT + kT * kT + 2;
 
@@ -226,7 +230,44 @@ void dspark_parity_batch(std::mt19937& rng, std::normal_distribution<float>& nd,
             Dev<float> dchp_b((size_t) kS * kT * 256), dfconf((size_t) kS * kT), dfcol((size_t) kS * kV);
             Dev<uint8_t> dfws(dspark_markov_workspace_bytes());
             check(cudaMemset(dfws.p, 0, dfws.n), "fws zero");
-            bool fok = true;
+            // Solo Q8_0 reference per slot (used to verify bitwise batched-vs-solo identity and < 1e-2 vs BF16)
+            std::vector<int32_t> solo_q8_tok((size_t) kS * (kT + 1), 0);
+            std::vector<float> solo_q8_conf((size_t) kS * kT, 0.0f);
+            std::vector<float> solo_q8_col_last((size_t) kS * kV, 0.0f);
+            dspark_conf_h(dcw.p, dbhc.p, kT, kSteps, kIn, kS, kT, dchp_b.p, qs);
+            {
+                Dev<int32_t> st_q8(kT + 1);
+                Dev<float> sc_q8(kT), scol_q8(kV);
+                for (int s = 0; s < kS; ++s) {
+                    std::vector<int32_t> init_tok(kT + 1, 0);
+                    init_tok[0] = btok[(size_t) s * (kT + 1)];
+                    check(basalt::core::device_copy(st_q8.p, init_tok.data(), (kT + 1) * sizeof(int32_t),
+                                                    cudaMemcpyHostToDevice),
+                          "solo q8 tok h2d");
+                    dspark_markov_stage_w1(dw2.p, st_q8.p, kT + 1, 0, 1, dfws.p, qs);
+                    for (int i = 0; i < kSteps; ++i) {
+                        const float* chp_si = dchp_b.p + ((size_t) s * kT + i) * 256;
+                        const float* log_si = dblog.p + ((size_t) s * kSteps + i) * kV;
+                        if (i == kSteps - 1) {
+                            dspark_markov_bias_conf(dw2_q8.p, log_si, dcw.p + kIn, chp_si, kV, scol_q8.p, sc_q8.p + i,
+                                                    dfws.p, qs);
+                        }
+                        dspark_markov_step_greedy(i + 1 < kSteps ? dw2.p : nullptr, dw2_q8.p, log_si, dcw.p + kIn,
+                                                  chp_si, kV, st_q8.p + i + 1, sc_q8.p + i, dfws.p, qs);
+                    }
+                    check(cudaStreamSynchronize(qs), "solo q8 ref");
+                    const auto t_v = st_q8.down();
+                    const auto c_v = sc_q8.down();
+                    const auto col_v = scol_q8.down();
+                    std::memcpy(&solo_q8_tok[(size_t) s * (kT + 1)], t_v.data(), (kT + 1) * sizeof(int32_t));
+                    std::memcpy(&solo_q8_conf[(size_t) s * kT], c_v.data(), kT * sizeof(float));
+                    std::memcpy(&solo_q8_col_last[(size_t) s * kV], col_v.data(), (size_t) kV * sizeof(float));
+                }
+            }
+            float max_q8_vs_bf16 = 0.0f;
+            for (size_t idx = 0; idx < solo_q8_col_last.size(); ++idx)
+                max_q8_vs_bf16 = std::max(max_q8_vs_bf16, std::fabs(solo_q8_col_last[idx] - got_col_last[idx]));
+            bool fok = max_q8_vs_bf16 < 1e-2f;
             uint64_t fnv_dev = 0, fnv_mapped = 0;
             for (int mapped = 0; mapped < 2; ++mapped) {
                 const uint16_t* w1_ptr = mapped ? mw1.dev : dw2.p;
@@ -241,12 +282,15 @@ void dspark_parity_batch(std::mt19937& rng, std::normal_distribution<float>& nd,
                     cudaGraph_t fg = nullptr;
                     cudaGraphExec_t fge = nullptr;
                     check(cudaStreamBeginCapture(qs, cudaStreamCaptureModeThreadLocal), "fused batch capture begin");
-                    dspark_conf_h(dcw.p, dbhc.p, kT, kSteps, kIn, ns, kT, dchp_b.p, qs);
-                    dspark_markov_stage_w1(w1_ptr, dftok.p, kT + 1, 0, ns, dfws.p, qs);
-                    for (int i = 0; i < kSteps; ++i) {
-                        dspark_markov_step_greedy_batch(i + 1 < kSteps ? w1_ptr : nullptr, dw2.p, dblog.p,
-                                                        dcw.p + kIn, dchp_b.p, dftok.p, kT + 1, i, kV, ns, kSteps, kT,
-                                                        dfconf.p, dfws.p, qs);
+                    {
+                        const basalt::kernels::PdlScope pdl(true, true);
+                        dspark_conf_h(dcw.p, dbhc.p, kT, kSteps, kIn, ns, kT, dchp_b.p, qs);
+                        dspark_markov_stage_w1(w1_ptr, dftok.p, kT + 1, 0, ns, dfws.p, qs);
+                        for (int i = 0; i < kSteps; ++i) {
+                            dspark_markov_step_greedy_batch(i + 1 < kSteps ? w1_ptr : nullptr, dw2_q8.p, dblog.p,
+                                                            dcw.p + kIn, dchp_b.p, dftok.p, kT + 1, i, kV, ns, kSteps,
+                                                            kT, dfconf.p, dfws.p, qs);
+                        }
                     }
                     check(cudaStreamEndCapture(qs, &fg), "fused batch capture end");
                     check(cudaGraphInstantiateWithFlags(&fge, fg, 0), "fused batch instantiate");
@@ -259,36 +303,40 @@ void dspark_parity_batch(std::mt19937& rng, std::normal_distribution<float>& nd,
                     const auto fc = dfconf.down();
                     for (int s = 0; s < ns && fok; ++s) {
                         for (int i = 0; i <= kSteps && fok; ++i) {
-                            fok = ft[(size_t) s * (kT + 1) + i] == got_tok[(size_t) s * (kT + 1) + i];
+                            fok = ft[(size_t) s * (kT + 1) + i] == solo_q8_tok[(size_t) s * (kT + 1) + i];
                             feed(&ft[(size_t) s * (kT + 1) + i], sizeof(int32_t));
                         }
                         for (int i = 0; i < kSteps && fok; ++i) {
-                            fok = std::memcmp(&fc[(size_t) s * kT + i], &got_conf[(size_t) s * kT + i],
+                            fok = std::memcmp(&fc[(size_t) s * kT + i], &solo_q8_conf[(size_t) s * kT + i],
                                               sizeof(float)) == 0;
                             feed(&fc[(size_t) s * kT + i], sizeof(float));
                         }
                     }
-                    // Also verify staged dspark_markov_bias_conf_batch on the last step against got_col_last
-                    dspark_markov_stage_w1(w1_ptr, dftok.p, kT + 1, kSteps - 1, ns, dfws.p, qs);
-                    dspark_markov_bias_conf_batch(dw2.p, dblog.p, dcw.p + kIn, dchp_b.p, kSteps - 1, kV, ns, kSteps,
-                                                  kT, dfcol.p, dfconf.p, dfws.p, qs);
+                    // Also verify staged dspark_markov_bias_conf_batch on the last step against solo_q8_col_last
+                    {
+                        const basalt::kernels::PdlScope pdl(true, true);
+                        dspark_markov_stage_w1(w1_ptr, dftok.p, kT + 1, kSteps - 1, ns, dfws.p, qs);
+                        dspark_markov_bias_conf_batch(dw2_q8.p, dblog.p, dcw.p + kIn, dchp_b.p, kSteps - 1, kV, ns,
+                                                      kSteps, kT, dfcol.p, dfconf.p, dfws.p, qs);
+                    }
                     check(cudaStreamSynchronize(qs), "fused batch bias_conf");
                     const auto fcol = dfcol.down(), fc2 = dfconf.down();
                     for (int s = 0; s < ns && fok; ++s) {
-                        fok = std::memcmp(fcol.data() + (size_t) s * kV, got_col_last.data() + (size_t) s * kV,
+                        fok = std::memcmp(fcol.data() + (size_t) s * kV, solo_q8_col_last.data() + (size_t) s * kV,
                                           (size_t) kV * sizeof(float)) == 0;
                         fok = fok && std::memcmp(&fc2[(size_t) s * kT + (kSteps - 1)],
-                                                 &got_conf[(size_t) s * kT + (kSteps - 1)], sizeof(float)) == 0;
+                                                 &solo_q8_conf[(size_t) s * kT + (kSteps - 1)], sizeof(float)) == 0;
                     }
                 }
                 (mapped ? fnv_mapped : fnv_dev) = h;
             }
             fok = fok && fnv_dev == fnv_mapped;
-            std::printf("%-22s %s (fnv=%016llx mapped=%016llx)\n", "batch markov fused", fok ? "bitwise" : "FAIL",
-                        (unsigned long long) fnv_dev, (unsigned long long) fnv_mapped);
+            std::printf("%-22s %s (max_vs_bf16=%.2e fnv=%016llx mapped=%016llx)\n", "batch markov fused q8",
+                        fok ? "bitwise" : "FAIL", max_q8_vs_bf16, (unsigned long long) fnv_dev,
+                        (unsigned long long) fnv_mapped);
             if (!fok) ++failures;
 
-            // 4c. Microbench: 3-step graph-captured fused Markov greedy (VRAM vs mapped host w1, solo & S=8)
+            // 4c. Microbench: 3-step graph-captured fused Q8_0 Markov greedy + PDL (VRAM vs mapped host w1, solo & S=8)
             {
                 constexpr int kFReps = 50;
                 auto bench_fused = [&](const char* label, const uint16_t* w1_ptr, int ns) {
@@ -296,17 +344,20 @@ void dspark_parity_batch(std::mt19937& rng, std::normal_distribution<float>& nd,
                     cudaGraph_t bg = nullptr;
                     cudaGraphExec_t bge = nullptr;
                     check(cudaStreamBeginCapture(qs, cudaStreamCaptureModeThreadLocal), "mb cap begin");
-                    dspark_markov_stage_w1(w1_ptr, bt.p, kT + 1, 0, ns, dfws.p, qs);
-                    for (int i = 0; i < kSteps; ++i) {
-                        if (ns == 1) {
-                            dspark_markov_step_greedy(i + 1 < kSteps ? w1_ptr : nullptr, dw2.p,
-                                                      dblog.p + (size_t) i * kV, dcw.p + kIn,
-                                                      dchp_b.p + (size_t) i * 256, kV, bt.p + i + 1, dfconf.p + i,
-                                                      dfws.p, qs);
-                        } else {
-                            dspark_markov_step_greedy_batch(i + 1 < kSteps ? w1_ptr : nullptr, dw2.p, dblog.p,
-                                                            dcw.p + kIn, dchp_b.p, bt.p, kT + 1, i, kV, ns, kSteps, kT,
-                                                            dfconf.p, dfws.p, qs);
+                    {
+                        const basalt::kernels::PdlScope pdl(true, true);
+                        dspark_markov_stage_w1(w1_ptr, bt.p, kT + 1, 0, ns, dfws.p, qs);
+                        for (int i = 0; i < kSteps; ++i) {
+                            if (ns == 1) {
+                                dspark_markov_step_greedy(i + 1 < kSteps ? w1_ptr : nullptr, dw2_q8.p,
+                                                          dblog.p + (size_t) i * kV, dcw.p + kIn,
+                                                          dchp_b.p + (size_t) i * 256, kV, bt.p + i + 1, dfconf.p + i,
+                                                          dfws.p, qs);
+                            } else {
+                                dspark_markov_step_greedy_batch(i + 1 < kSteps ? w1_ptr : nullptr, dw2_q8.p, dblog.p,
+                                                                dcw.p + kIn, dchp_b.p, bt.p, kT + 1, i, kV, ns, kSteps,
+                                                                kT, dfconf.p, dfws.p, qs);
+                            }
                         }
                     }
                     check(cudaStreamEndCapture(qs, &bg), "mb cap end");
@@ -322,14 +373,14 @@ void dspark_parity_batch(std::mt19937& rng, std::normal_distribution<float>& nd,
                     check(cudaEventElapsedTime(&ms, e0, e1), "mb elapsed");
                     cudaGraphExecDestroy(bge);
                     const double us_step = (double) ms * 1000.0 / (kFReps * kSteps);
-                    const double bytes_step = (double) kV * (256.0 * 2.0 + (double) ns * 4.0);
+                    const double bytes_step = (double) kV * ((double) kMarkovQ8RowBytes + (double) ns * 4.0);
                     std::printf("bench: %-26s %6.2f us/step (%6.0f GB/s, L2-warm)\n", label, us_step,
                                 bytes_step / (us_step * 1e-6) / 1e9);
                 };
-                bench_fused("fused solo VRAM w1", dw2.p, 1);
-                bench_fused("fused solo mapped w1", mw1.dev, 1);
-                bench_fused("fused S=8  VRAM w1", dw2.p, kS);
-                bench_fused("fused S=8  mapped w1", mw1.dev, kS);
+                bench_fused("fused q8 solo VRAM w1", dw2.p, 1);
+                bench_fused("fused q8 solo mapped w1", mw1.dev, 1);
+                bench_fused("fused q8 S=8  VRAM w1", dw2.p, kS);
+                bench_fused("fused q8 S=8  mapped w1", mw1.dev, kS);
             }
         }
 

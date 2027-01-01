@@ -134,30 +134,33 @@ void dspark_conf_h(const float* w, const float* hcout, int h_rows_per_slot, int 
 void dspark_markov_stage_w1(const uint16_t* w1, const int32_t* dtok, int tok_stride, int step_i, int n_slots,
                             void* workspace, void* stream);
 
-/// Fused solo confidence tail + Markov bias + greedy argmax reading the staged `w1` row from `workspace`.
-/// Writes `*tok_out` and (if non-null) `*conf_out`. When `w1_next` is non-null, the final reduction warp stages
-/// `w1_next[*tok_out]` into `workspace` for the following step. Bitwise identical to `dspark_markov_gather` +
-/// `dspark_conf` + `dspark_markov_bias` + `argmax_index`.
-void dspark_markov_step_greedy(const uint16_t* w1_next, const uint16_t* w2, const float* logits,
+/// Bytes of one Q8_0 row of `markov_w2` (rank 256 = 8 blocks of 32 elements x 34 bytes/block).
+constexpr int kMarkovQ8RowBytes = (256 / 32) * 34;
+
+/// Fused solo confidence tail + Q8_0 Markov bias + greedy argmax reading the staged `w1` row from `workspace`.
+/// `w2` is Q8_0 `[n_vocab][kMarkovQ8RowBytes]`. Writes `*tok_out` and (if non-null) `*conf_out`. When `w1_next` is
+/// non-null, the final reduction warp stages `w1_next[*tok_out]` into `workspace` for the following step.
+void dspark_markov_step_greedy(const uint16_t* w1_next, const uint8_t* w2, const float* logits,
                                const float* conf_w_tail, const float* conf_hp_row, int n_vocab, int32_t* tok_out,
                                float* conf_out, void* workspace, void* stream);
 
-/// Fused batched confidence tail + Markov bias + greedy argmax for `n_slots` in 1..kDsparkMaxBatchSlots, reading
+/// Fused batched confidence tail + Q8_0 Markov bias + greedy argmax for `n_slots` in 1..kDsparkMaxBatchSlots, reading
 /// staged `w1` rows from `workspace` and tail-staging each slot's picked row from `w1_next` when non-null.
-void dspark_markov_step_greedy_batch(const uint16_t* w1_next, const uint16_t* w2, const float* logits,
+/// `w2` is Q8_0 `[n_vocab][kMarkovQ8RowBytes]`.
+void dspark_markov_step_greedy_batch(const uint16_t* w1_next, const uint8_t* w2, const float* logits,
                                      const float* conf_w_tail, const float* conf_hp, int32_t* dtok_batch,
                                      int tok_stride, int step_i, int n_vocab, int n_slots, int slot_logit_rows,
                                      int conf_stride, float* dconf_batch, void* workspace, void* stream);
 
-/// Fused solo confidence tail + Markov bias reading the staged `w1` row from `workspace`, writing `col[0..n_vocab)`
-/// for stochastic sampling.
-void dspark_markov_bias_conf(const uint16_t* w2, const float* logits, const float* conf_w_tail,
+/// Fused solo confidence tail + Q8_0 Markov bias reading the staged `w1` row from `workspace`, writing `col[0..n_vocab)`
+/// for stochastic sampling. `w2` is Q8_0 `[n_vocab][kMarkovQ8RowBytes]`.
+void dspark_markov_bias_conf(const uint8_t* w2, const float* logits, const float* conf_w_tail,
                              const float* conf_hp_row, int n_vocab, float* col, float* conf_out,
                              const void* workspace, void* stream);
 
-/// Fused batched confidence tail + Markov bias reading staged `w1` rows from `workspace`, writing
-/// `col_batch[n_slots * n_vocab]` for sampling.
-void dspark_markov_bias_conf_batch(const uint16_t* w2, const float* logits, const float* conf_w_tail,
+/// Fused batched confidence tail + Q8_0 Markov bias reading staged `w1` rows from `workspace`, writing
+/// `col_batch[n_slots * n_vocab]` for sampling. `w2` is Q8_0 `[n_vocab][kMarkovQ8RowBytes]`.
+void dspark_markov_bias_conf_batch(const uint8_t* w2, const float* logits, const float* conf_w_tail,
                                    const float* conf_hp, int step_i, int n_vocab, int n_slots, int slot_logit_rows,
                                    int conf_stride, float* col_batch, float* dconf_batch, const void* workspace,
                                    void* stream);
