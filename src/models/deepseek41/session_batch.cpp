@@ -1,5 +1,6 @@
 // src/models/deepseek41/session_batch.cpp - Session batch windows: reserve, stage, take and draw, and the batch layer passes.
 #include "models/deepseek41/session_internal.hpp"
+#include "models/deepseek41/multi_attn_plan.hpp"
 
 namespace basalt::models::deepseek41 {
 
@@ -241,6 +242,27 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
     ra.weight_scale = g_.weight_scale;
     std::string err;
     if (lossy_) lossy_->publish_held(stream_);   // ahead of the window's first router on this card's stream
+    MaPlan ma_plan;
+    bool has_ma_plan = false;
+    if (v.n > 1 && R <= MaPlan::kMaxBatchRows) {
+        int32_t seq[MaPlan::kMaxBatchRows];
+        int64_t pos64[MaPlan::kMaxBatchRows];
+        for (int i = 0; i < v.n; ++i) {
+            int32_t sid = i;
+            for (int j = 0; j < i; ++j) {
+                if (v.ss[j] == v.ss[i]) {
+                    sid = j;
+                    break;
+                }
+            }
+            for (int t = 0; t < rows(i); ++t) {
+                const size_t r = row0(i) + (size_t) t;
+                seq[r] = sid;
+                pos64[r] = v.reqs[i].pos + t;
+            }
+        }
+        has_ma_plan = MaPlan::build(seq, pos64, R, ma_plan);
+    }
     const int32_t* wpos[2] = {nullptr, nullptr};
     for (int il = il_lo; il < il_hi; ++il) {
         const bool expand = il > 0 && !(split_ && il == xcut_);   // the previous layer's expansion into x_, on its own card
@@ -318,7 +340,9 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
                 r0[i] = (int) row0(i);
                 nr[i] = rows(i);
             }
-            if (!op_[card]->attention_rows(il, v.n, segs, r0, nr, R, wpos[card], normed_, attn_out_, st, err_)) return false;
+            if (!op_[card]->attention_rows(il, v.n, segs, r0, nr, R, wpos[card], normed_, attn_out_, st, err_,
+                                           has_ma_plan ? &ma_plan : nullptr))
+                return false;
         }
         DS_CUDA(cudaStreamWaitEvent(stream_, mix_ev_[1], 0));
         hc_post(attn_out_, x_, coef_a_, kHcCoef, R, (int) n, x2_, st);

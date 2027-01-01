@@ -11,7 +11,7 @@ set_target_properties(deepseek41_attn PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUD
 
 if(BUILD_TESTING)
   add_executable(ds41_attn_mqa_parity src/models/deepseek41/kernels/attn_mqa_parity.cpp)
-  target_include_directories(ds41_attn_mqa_parity PRIVATE ${_gpu_include_directories})
+  target_include_directories(ds41_attn_mqa_parity PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(ds41_attn_mqa_parity PRIVATE deepseek41_attn ${_gpu_runtime_target})
   basalt_gpu_test(NAME ds41_attn_mqa_parity COMMAND ds41_attn_mqa_parity)
   add_executable(ds41_attn_out_parity src/models/deepseek41/kernels/attn_out_parity.cpp)

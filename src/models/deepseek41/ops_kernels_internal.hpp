@@ -113,6 +113,7 @@ struct CardScratch {
     void *xq = nullptr, *xq2 = nullptr, *cws = nullptr;
     float *kvraw = nullptr, *qr = nullptr, *q = nullptr, *attn = nullptr, *oa = nullptr, *mws = nullptr;
     int32_t *ids = nullptr, *idn = nullptr, *cand = nullptr, *cand_n = nullptr, *wpos = nullptr;
+    uint8_t* swa_kv = nullptr;   // shared scratch KV buffer for single-launch multi-conversation SWA (MaPlan)
     float *sh_g = nullptr, *sh_u = nullptr, *sh_h = nullptr;
     void *sh_q1 = nullptr, *sh_q2 = nullptr;
     int32_t* ad_rows = nullptr;                      // with adapters: each window row's,
@@ -273,12 +274,13 @@ public:
     CompressArgs compress_args(int il);
     bool attn_impl(int il, int T, const float* x, float* out, void* stream, std::string& err);
     bool attention_rows(int il, int n_segs, LayerOps* const* segs, const int* row0, const int* n, int rows, const int32_t* pos,
-                        const float* x, float* out, void* stream, std::string& err) override;
+                        const float* x, float* out, void* stream, std::string& err,
+                        const MaPlan* ma_plan = nullptr) override;
     const int32_t* window_positions(const int32_t* pos, int rows, void* stream) override;
 
     void* fixed_extra() const override { return extra_; }
     bool attn_rows(int il, int n_segs, KernelOps* const* seg, const int* row0, const int* nr, int R, const int32_t* qpos,
-                   const float* x, float* out, void* stream, std::string& err);
+                   const float* x, float* out, void* stream, std::string& err, const MaPlan* ma_plan = nullptr);
     Staging staging() const { return expert_staging(m_); }
     core::ExpertTier::Reserve tier_reserve() const { return m_.tier_reserve(card_); }
     bool ensure_staging(std::string& err) override;
@@ -395,6 +397,7 @@ private:
     int win_n_ = 0;
     int64_t win_pos0_ = 0;
     int32_t *dpos_ = nullptr, *ids_ = nullptr, *idn_ = nullptr, *cand_ = nullptr, *cand_n_ = nullptr;
+    uint8_t* swa_kv_ = nullptr;
     bool (*overlap_fn_)(void*) = nullptr;
     void* overlap_ctx_ = nullptr;
 };

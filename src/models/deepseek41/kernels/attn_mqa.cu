@@ -846,3 +846,5 @@ void sparse_mqa_batch(const MqaBatchArgs& a, int ws_cap, float* workspace, void*
 }
 
 }  // namespace basalt::models::deepseek41
+
+#include "attn_mqa_swa_multi.cuh"

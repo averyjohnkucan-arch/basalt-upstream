@@ -1,8 +1,13 @@
 // src/models/deepseek41/ops_kernels_attn.cpp - KernelOps attention: compressor arguments, attention rows and the tier check.
 #include "models/deepseek41/ops_kernels_internal.hpp"
+#include "models/deepseek41/multi_attn_plan.hpp"
 #include "basalt/kernels/pdl.hpp"
 
 namespace basalt::models::deepseek41 {
+
+static_assert(kMaWin == kWindow && kMaWin == kAttnWindow, "MaPlan window width must match SWA window");
+static_assert(kMaMaxBatchRows == kSwaMultiMaxRows, "MaPlan max batch rows must match SWA multi-attn");
+static_assert(kMaMaxScratchRows == kSwaMultiScratchRows, "MaPlan scratch rows must match SWA multi-attn");
 
 CompressArgs KernelOps::compress_args(int il) {
     const int ratio = g_.compress_ratio[(size_t) il];
@@ -36,7 +41,7 @@ bool KernelOps::attn_impl(int il, int T, const float* x, float* out, void* strea
 }
 
 bool KernelOps::attention_rows(int il, int n_segs, LayerOps* const* segs, const int* row0, const int* n, int rows, const int32_t* pos,
-                    const float* x, float* out, void* stream, std::string& err) {
+                    const float* x, float* out, void* stream, std::string& err, const MaPlan* ma_plan) {
     KernelOps* ops[kMaxRows];
     if (n_segs < 1 || n_segs > kMaxRows || rows < 1 || rows > m_.batch_rows()) {
         err = "deepseek41: a batch window of " + std::to_string(rows) + " rows";
@@ -59,7 +64,7 @@ bool KernelOps::attention_rows(int il, int n_segs, LayerOps* const* segs, const 
         err = "deepseek41: window attention segments do not cover every row";
         return false;
     }
-    return attn_rows(il, n_segs, ops, row0, n, rows, pos, x, out, stream, err);
+    return attn_rows(il, n_segs, ops, row0, n, rows, pos, x, out, stream, err, ma_plan);
 }
 
 const int32_t* KernelOps::window_positions(const int32_t* pos, int rows, void* stream) {
@@ -71,7 +76,7 @@ const int32_t* KernelOps::window_positions(const int32_t* pos, int rows, void* s
 // native_mmvq's columns), each segment's ring, compressor, indexer and sparse attention through its session's
 // state, as its own window of that many rows. `qpos`: the rows' positions on the device.
 bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* row0, const int* nr, int R, const int32_t* qpos,
-               const float* x, float* out, void* stream, std::string& err) {
+               const float* x, float* out, void* stream, std::string& err, const MaPlan* ma_plan) {
     const int ratio = g_.compress_ratio[(size_t) il];
     const int kind = ratio ? 1 : 0;
     auto W = [&](const char* s) { return m_.tensor(il, s); };
@@ -94,6 +99,30 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
     if (!after(ms, br_[0], br_ev_[0])) return failed("attention branch");
     const int ks = ratio ? kv_source(il) : -1;
     const bool compressing = ratio && ks == il, indexing = ratio && index_source(il) == il;
+    // Single-launch multi-conversation SWA path (Project Maya 1.2.16, MIT) for SWA-only layers with T <= 16 rows.
+    bool use_ma = (ratio == 0) && (n_segs > 1) && (ma_plan != nullptr) && (ma_plan->n_rows == R) &&
+                  (ma_plan->n_runs >= 1) && (swa_kv_ != nullptr);
+    SwaMultiKvArgs ma_kv;
+    if (use_ma) {
+        ma_kv.n_rows = R;
+        ma_kv.n_runs = ma_plan->n_runs;
+        ma_kv.win = ma_plan->win;
+        ma_kv.win_cap = kWindowSlots;
+        ma_kv.win_type = fmt_ == CacheFormat::Fp8 ? LatentType::Fp8 : LatentType::F16;
+        ma_kv.scratch = swa_kv_;
+        for (int u = 0; u < ma_plan->n_runs; ++u) {
+            const MaRun& r = ma_plan->runs[u];
+            if (r.seq < 0 || r.seq >= n_segs || r.r0 < 0 || r.r0 + r.n > R) {
+                use_ma = false;
+                break;
+            }
+            ma_kv.runs[u] = {seg[r.seq]->ring_[il], r.r0, r.n, r.p0, r.e0};
+            for (int i = 0; i < r.n; ++i) ma_kv.row_run[r.r0 + i] = (uint8_t) u;
+        }
+        if (use_ma) {
+            for (int t = 0; t < R; ++t) ma_kv.dst[t] = ma_plan->dst[t];
+        }
+    }
     IndexerArgs ia;
     const auto index_seg = [&](int i) {   // the indexer's head weights then its selection share one workspace
         ia.comp_ik = seg[i]->comp_ik_[ks];
@@ -107,7 +136,10 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
         const kernels::PdlScope pdl_off(false);
         kernels::native_mmvq(wkv->type, wkv->ptr, xq_, kvraw_, kAttnEmbd, kLatent, R, br_[0]);
         adapt(il, {{At::Kv, kvraw_}}, x, R, 1, br_[0]);
-        if (n_segs == 1) {
+        if (use_ma) {
+            swa_multi_gather(ma_kv, br_[0]);
+            swa_multi_kv_write(kvraw_, (const float*) kvn->ptr, qpos, R, g_.rms_eps, freq_[kind], ma_kv, br_[0]);
+        } else if (n_segs == 1) {
             kv_window(kvraw_, (const float*) kvn->ptr, dpos(0), nr[0], g_.rms_eps, freq_[kind], nullptr,
                       seg[0]->ring_[il], fmt_, br_[0]);
         } else {
@@ -183,7 +215,23 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
     if (!after(br_[0], ms, br_ev_[4]) || ((compressing || indexing) && !after(br_[1], ms, br_ev_[5])))
         return failed("attention branch");
     const int sel = ratio ? kTopK : 0;
-    if (n_segs == 1) {
+    if (use_ma) {
+        SwaMultiAttnArgs sa;
+        sa.n_rows = R;
+        sa.q = q_;
+        sa.scratch_kv = swa_kv_;
+        sa.win_type = fmt_ == CacheFormat::Fp8 ? LatentType::Fp8 : LatentType::F16;
+        sa.sinks = (const float*) sk->ptr;
+        sa.qpos = qpos;
+        sa.rope = rope_[kind];
+        sa.xq_out = xq_;
+        for (int t = 0; t < R; ++t) {
+            sa.win0[t] = ma_plan->win0[t];
+            sa.nwin[t] = ma_plan->nwin[t];
+        }
+        swa_multi_attn(sa, stream);
+        swa_multi_scatter(ma_kv, stream);
+    } else if (n_segs == 1) {
         const int32_t* dp = dpos(0);
         MqaArgs a;
         a.n_tokens = nr[0];
