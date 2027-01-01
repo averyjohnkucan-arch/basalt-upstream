@@ -594,7 +594,8 @@ void Session::tap_features() {
     if (!drafter_) return;
     prefill_->layer_tap = [this](int il, const float* x, int T, void* st) {
         const int card = m_.card_of(il);
-        if (il == feat_first_on_[(size_t) card] && card == drafter_card_) drafter_->after_staging(st);
+        if (il == feat_first_on_[(size_t) card] && card == drafter_card_ && drafter_dev_ == cs_[(size_t) card].dev)
+            drafter_->after_staging(st);
         const int slot = drafter_->feature_slot(il);
         if (slot < 0) return;
         tap_rows_ = std::min(T, kDsparkWindow);
@@ -628,11 +629,14 @@ bool Session::flush_features(int64_t upto, std::string& err) {
     }
     const size_t ff = (size_t) drafter_->feature_floats(), n = (size_t) g_.n_embd;
     if (!split_) {
-        if (cudaMemcpyAsync(h_dfeat_, dfeat_, (size_t) q * ff * sizeof(float), cudaMemcpyDeviceToHost, stream_) !=
-                cudaSuccess ||
-            core::window_sync::host_sync(stream_) != cudaSuccess) {
-            err = "deepseek41: cannot read the drafter's features";
-            return false;
+        {
+            core::OnDevice here(cs_[0].dev);
+            if (cudaMemcpyAsync(h_dfeat_, dfeat_, (size_t) q * ff * sizeof(float), cudaMemcpyDeviceToHost, stream_) !=
+                    cudaSuccess ||
+                core::window_sync::host_sync(stream_) != cudaSuccess) {
+                err = "deepseek41: cannot read the drafter's features";
+                return false;
+            }
         }
         return drafter_->inject(dwin_, feat_pos0_, q, h_dfeat_, err);
     }

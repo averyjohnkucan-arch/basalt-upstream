@@ -268,6 +268,84 @@ std::vector<int> stage_cuts(const GpuCards& c, int n_layers, int lo) {
     return first;
 }
 
+std::vector<int> validate_drafter_gpus(const GpuCards& c, const std::vector<int>& explicit_devices, std::string& err) {
+    err.clear();
+    if (explicit_devices.empty()) {
+        err = "drafter GPU list is empty";
+        return {};
+    }
+    std::vector<int> resolved;
+    resolved.reserve(explicit_devices.size());
+    std::vector<bool> seen(c.cards.size(), false);
+    for (int dev : explicit_devices) {
+        if (dev < 0) {
+            err = "drafter GPU " + std::to_string(dev) + " is negative";
+            return {};
+        }
+        int match = -1;
+        for (size_t i = 0; i < c.cards.size(); ++i) {
+            if (c.cards[i].device == dev) {
+                match = (int) i;
+                break;
+            }
+        }
+        if (match < 0) {
+            err = "drafter GPU " + std::to_string(dev) + " is not among the " + std::to_string(c.cards.size()) +
+                  " selected GPU(s)";
+            return {};
+        }
+        if (seen[(size_t) match]) {
+            err = "drafter GPU " + std::to_string(dev) + " is listed more than once";
+            return {};
+        }
+        seen[(size_t) match] = true;
+        resolved.push_back(match);
+    }
+    return resolved;
+}
+
+DrafterPlacement choose_drafter_gpu(const GpuCards& c, const std::vector<uint64_t>& free_after_split,
+                                    const std::vector<uint64_t>& drafter_bytes,
+                                    const std::vector<uint64_t>& min_headroom, int explicit_device, int prefer_card) {
+    DrafterPlacement out;
+    if (c.cards.empty()) return out;
+    if (explicit_device >= 0) {
+        std::string err;
+        const std::vector<int> idx = validate_drafter_gpus(c, {explicit_device}, err);
+        if (idx.empty()) {
+            out.error = std::move(err);
+            return out;
+        }
+        out.card = idx[0];
+        out.device = c.cards[(size_t) out.card].device;
+        return out;
+    }
+    const int pref = std::clamp(prefer_card, 0, (int) c.cards.size() - 1);
+    if (c.cards.size() == 1 || c.diag_same) {
+        out.card = pref;
+        out.device = c.cards[(size_t) pref].device;
+        return out;
+    }
+    int best = -1;
+    uint64_t best_rem = 0;
+    for (size_t i = 0; i < c.cards.size(); ++i) {
+        const uint64_t free_b = i < free_after_split.size() ? free_after_split[i] : c.cards[i].free;
+        const uint64_t need_b =
+            i < drafter_bytes.size() ? drafter_bytes[i] : (drafter_bytes.empty() ? 0 : drafter_bytes[0]);
+        const uint64_t head_b = i < min_headroom.size() ? min_headroom[i] : 0;
+        if (need_b > free_b || head_b > free_b - need_b) continue;
+        const uint64_t rem = free_b - need_b;
+        const bool better = best < 0 || rem > best_rem || (rem == best_rem && (int) i == pref);
+        if (better) {
+            best = (int) i;
+            best_rem = rem;
+        }
+    }
+    out.card = best >= 0 ? best : pref;
+    out.device = c.cards[(size_t) out.card].device;
+    return out;
+}
+
 std::string gpu_start_line(const GpuCards& c) {
     if (c.cards.empty()) return "gpus: none";
     if (c.cards.size() == 1) return "gpus: " + card_name(c.cards[0]);
