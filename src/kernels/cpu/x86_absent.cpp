@@ -15,6 +15,7 @@
 #include "basalt/kernels/cpu/mxfp4_avx512.hpp"
 #include "basalt/kernels/cpu/nvfp4_avx2.hpp"
 #include "basalt/kernels/cpu/nvfp4_avx512.hpp"
+#include "basalt/kernels/cpu/tp_allreduce_host.hpp"
 #include "basalt/log.hpp"
 
 #include <cstdlib>
@@ -194,5 +195,8 @@ void q2_0_gguf_rows_multi_avx2(const uint8_t*, size_t, int, const ActQ* const*, 
 }
 void act_quant_q8_1(const float*, int, ActQ&) { absent("act_quant_q8_1"); }
 void act_quant_q8_1_avx2(const float*, int, ActQ&) { absent("act_quant_q8_1_avx2"); }
+void tp_allreduce_fp16_host_avx2(const uint16_t* const*, int, uint16_t*, size_t) noexcept {
+    absent("tp_allreduce_fp16_host_avx2");
+}
 
 }  // namespace basalt::kernels::cpu

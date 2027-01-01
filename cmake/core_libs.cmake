@@ -169,6 +169,7 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/exl3_pair_w6.cu
                         src/kernels/cuda/exl3_pair_w8.cu
                         src/kernels/cuda/tp_allreduce.cu
+                        src/kernels/cuda/tp_allreduce_fp16.cu
                         src/kernels/cuda/tp_allreduce_fp8.cu
                         src/kernels/cuda/tp_rows.cu
                         src/kernels/cuda/tp_packed.cu
@@ -182,7 +183,7 @@ add_library(kernels_tile STATIC src/kernels/cuda/moe_tile.cu src/kernels/cuda/he
 set_target_properties(kernels_tile PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
 target_include_directories(kernels_tile PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(kernels_tile PUBLIC core ${_gpu_runtime_target})
-target_link_libraries(kernels PUBLIC core artifact kernels_tile)
+target_link_libraries(kernels PUBLIC core artifact kernels_tile kernels_cpu)
 # Dense STQ-Trellis (PAIR1) decode and prompt kernels: mma tiles and block-scaled MXFP8 mma require
 # architecture-specific instructions.
 add_library(stq_dense_kernels STATIC src/kernels/cuda/stq_dense.cu src/kernels/cuda/stq_dense_ws.cu

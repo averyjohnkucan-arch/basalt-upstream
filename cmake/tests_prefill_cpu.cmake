@@ -490,6 +490,10 @@ if(BUILD_TESTING)
   basalt_cpu_test(NAME iq_planes_test COMMAND iq_planes_test)
   set_tests_properties(iq_planes_test PROPERTIES SKIP_RETURN_CODE 77 LABELS "cpu;avx2")
 
+  add_executable(tp_allreduce_host_test tests/kernels/cpu/tp_allreduce_host_test.cpp)
+  target_link_libraries(tp_allreduce_host_test PRIVATE kernels_cpu)
+  basalt_cpu_test(NAME tp_allreduce_host_test COMMAND tp_allreduce_host_test)
+
   # DirectFile has a Linux backend and a Windows backend, and this test covers those two; macOS is not a platform
   # the engine builds for.
   if((UNIX AND NOT APPLE) OR WIN32)

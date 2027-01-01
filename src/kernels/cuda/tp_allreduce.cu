@@ -453,7 +453,11 @@ bool tp_sync_alloc(TpSync pair[2], int dev0, int dev1, int max_f32_elems, int64_
         if (host) {
             s.my_sig = static_cast<uint64_t*>(dp(h + (2 + r) * 256));
             s.head_sig = static_cast<uint64_t*>(dp(h + (4 + r) * 256));
-            if (max_f32_elems > 0) s.my_recv_f32 = static_cast<float*>(dp(f32_h[r]));
+            if (max_f32_elems > 0) {
+                s.my_recv_f32 = static_cast<float*>(dp(f32_h[r]));
+                s.h_recv_f16[0] = reinterpret_cast<uint16_t*>(f32_h[0]);
+                s.h_recv_f16[1] = reinterpret_cast<uint16_t*>(f32_h[1]);
+            }
             if (prompt) s.my_recv_sl = static_cast<float*>(dp(sl_h[r]));
             if (ag_bytes > 0) s.my_recv_ag = static_cast<uint16_t*>(dp(ag_h[r]));
             if (ag_f32_bytes > 0) {   // the BF16 view aliases the FP32 all-gather area

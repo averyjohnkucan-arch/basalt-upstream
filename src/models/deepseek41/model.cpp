@@ -9,7 +9,6 @@
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/peer_experts.hpp"
-#include "basalt/core/peer_experts.hpp"
 #include "basalt/core/tier_policy.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/on_device.hpp"
@@ -18,6 +17,7 @@
 #include "basalt/model/pack_json.hpp"
 #include "models/deepseek41/model.hpp"
 #include "models/deepseek41/engram_external.hpp"
+#include "models/deepseek41/tp_worker.hpp"
 #include "models/deepseek41/layer_ops.hpp"
 
 #include "basalt/artifact/dequant.hpp"
@@ -118,8 +118,11 @@ void DsModel::clear_shared_prefill() const {
     }
 }
 
+DsModel::DsModel() = default;
+
 DsModel::~DsModel() {
     clear_shared_prefill();
+    tp_free_all();
     if (vhead_proxy_ || vhead_ws_) {
         core::OnDevice here(card_device(head_card()));
         if (vhead_proxy_) cudaFree(vhead_proxy_);
@@ -571,6 +574,10 @@ bool DsModel::open_mmproj(vision::Mmproj& mp, std::string& err) const {
 
 std::string DsModel::gpu_report(int card) const {
     if (card < 0) return {};
+    if (tp2_) {
+        if (card > 1) return {};
+        return "tensor rank " + std::to_string(card) + " (" + kernels::tp_link_name(tp_link_) + ")";
+    }
     if (cut_ > 0) {
         if (card > 1) return {};
         const int lo = card == 0 ? 0 : cut_;
@@ -694,12 +701,17 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     split_spec_ = {};
     tier_lo_ = {0, 0};
     tier_n_ = {g.n_layers, g.n_layers};
-    // gpu-mode split: the layer split cut before any tensor is placed, so every allocation below knows its card
-    req_ = &req;
-    const bool split_ok = split_open(req.gpus, err);
-    req_ = nullptr;   // the request is the caller's: only the hooks above read it, through this pointer
-    if (!split_ok) return {model::Status::Error, "deepseek41: " + err};
-    if (!load(reads, req.ple_io == "ram", req.external_engram_gguf, err)) return {model::Status::Error, "deepseek41: " + err};
+    // gpu-mode tensor: 2-card TP dense sharding + TpSync foundation
+    if (req.gpus.mode == program::GpuMode::Tensor) {
+        if (!load_tp2(req, reads, err)) return {model::Status::Error, "deepseek41: " + err};
+    } else {
+        // gpu-mode split: the layer split cut before any tensor is placed, so every allocation below knows its card
+        req_ = &req;
+        const bool split_ok = split_open(req.gpus, err);
+        req_ = nullptr;   // the request is the caller's: only the hooks above read it, through this pointer
+        if (!split_ok) return {model::Status::Error, "deepseek41: " + err};
+        if (!load(reads, req.ple_io == "ram", req.external_engram_gguf, err)) return {model::Status::Error, "deepseek41: " + err};
+    }
     for (int c = 0; adapters() != nullptr && c < cards(); ++c) {
         core::OnDevice here(card_device(c));
         const int lo = tier_lo(c), hi = lo + tier_layers(c);

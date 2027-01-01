@@ -84,7 +84,7 @@ public:
     bool pooled_slots(const program::CommonOptions&) const override { return true; }
     // a prompt reads on the serving thread with the windows between its chunks (Session::prefill_beside_rows)
     bool reads_beside(const program::CommonOptions&) const override { return false; }
-    program::GpuModes gpu_modes() const override { return {kMaxSecondCards + 1, 2, 0, true}; }   // peer/split; peer_ada: prefill_ffn.cu builds for sm_89
+    program::GpuModes gpu_modes() const override { return {kMaxSecondCards + 1, 2, 2, true}; }   // peer/split/tensor; peer_ada: prefill_ffn.cu builds for sm_89
     void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& out) const override { DsModel::plan_memory(ask, out); }
 
 
@@ -95,6 +95,10 @@ public:
         }
         if (row.id == model::Flag::deepseek_engram_gguf) {
             o.external_engram_gguf = value.text;
+            return true;
+        }
+        if (row.id == model::Flag::diag_tensor_link) {
+            tensor_link_mode() = value.text;
             return true;
         }
         if (row.id != model::Flag::draft_experts) return false;

@@ -32,6 +32,7 @@ struct TpSync {
     TpLink link = TpLink::P2P;
     uint8_t* h_region = nullptr;    ///< TpLink::Host: the pair's mapped pinned region (mailboxes, flags, top-k inbox)
     void* vmm_peer_region = nullptr;///< TpLink::P2P: owned VmmPeerBuffer holding peer-accessible mailboxes/flags (null for legacy)
+    uint16_t* h_recv_f16[2] = {};   ///< TpLink::Host: host pointers to rank 0/1 FP16 staging mailboxes in h_region
 
     uint64_t* my_epoch = nullptr;   ///< local VRAM [1], monotonic counter
     uint64_t* my_sig = nullptr;     ///< [1] written by the peer (local VRAM, or the host region)
@@ -126,6 +127,12 @@ bool tp_sync_recover(TpSync pair[2], int wait_ms, std::string& err);
 /// Deterministic 2-GPU FP32 All-Reduce (`out = rank0_in + rank1_in`, in-place safe). n_elems must be divisible by 4;
 /// more than the inbox holds goes in inbox-sized pieces.
 void tp_allreduce_f32(const float* in_local, float* out, int n_elems, const TpSync& sync, void* stream);
+
+/// Bit-exact 2-GPU FP16 All-Reduce (`out = fp16_rne(clamp(fp32(r0) + fp32(r1), -65504, 65504))`, in-place safe).
+/// On TpLink::Host with host rendezvous (`dma_bar != nullptr`), reduces on the CPU via AVX2/F16C (with portable scalar
+/// fallback); on TpLink::P2P or inside a captured CUDA graph, runs the bitwise-identical GPU kernel.
+/// Adapted from Project Maya 1.2.16 (MIT).
+void tp_allreduce_fp16(const uint16_t* in_local, uint16_t* out, int n_elems, const TpSync& sync, void* stream);
 
 /// tp_allreduce_f32 for a prompt pair outside a graph: both ranks' host threads meet first, then rank 0 launches and
 /// rank 1 after it.  The kernel's wait on the card then spans the peer's launch alone, never host work the peer still
