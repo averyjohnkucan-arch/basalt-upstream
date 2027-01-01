@@ -2,6 +2,7 @@
 #include "basalt/core/card_link.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/clock.hpp"
 #include "basalt/platform/system.hpp"
@@ -33,6 +34,7 @@ enum class PairState : uint8_t {
 
 std::mutex g_p2p_mu;
 std::map<std::pair<int, int>, PairState> g_pair_state;
+std::map<std::pair<int, int>, PairState> g_vmm_pair_state;
 
 uint32_t probe_word(uint32_t i, uint32_t seed) {
     uint32_t x = (i + 1u) * 2654435761u ^ seed;
@@ -70,10 +72,13 @@ bool check_probe_words(const std::vector<uint32_t>& got, const std::vector<uint3
     return false;
 }
 
-bool verify_peer_link(int a, int b, std::string& reason) {
+bool verify_peer_link(int a, int b, bool use_vmm, std::string& reason, bool* alloc_failed = nullptr) {
+    if (alloc_failed != nullptr) *alloc_failed = false;
     constexpr size_t kProbeWords = 16384;   // 64 KiB
     constexpr size_t kProbeBytes = kProbeWords * sizeof(uint32_t);
 
+    vmm::VmmPeerBuffer vmm_a;
+    vmm::VmmPeerBuffer vmm_b;
     uint32_t* d_a = nullptr;
     uint32_t* d_b = nullptr;
     cudaStream_t st_a = nullptr;
@@ -90,15 +95,22 @@ bool verify_peer_link(int a, int b, std::string& reason) {
             (void) cudaStreamDestroy(st_b);
             st_b = nullptr;
         }
-        if (d_a != nullptr) {
-            const OnDevice on_a(a);
-            (void) cudaFree(d_a);
+        if (use_vmm) {
+            vmm_a.reset();
+            vmm_b.reset();
             d_a = nullptr;
-        }
-        if (d_b != nullptr) {
-            const OnDevice on_b(b);
-            (void) cudaFree(d_b);
             d_b = nullptr;
+        } else {
+            if (d_a != nullptr) {
+                const OnDevice on_a(a);
+                (void) cudaFree(d_a);
+                d_a = nullptr;
+            }
+            if (d_b != nullptr) {
+                const OnDevice on_b(b);
+                (void) cudaFree(d_b);
+                d_b = nullptr;
+            }
         }
         (void) cudaGetLastError();
     };
@@ -109,18 +121,41 @@ bool verify_peer_link(int a, int b, std::string& reason) {
         return false;
     };
 
+    if (use_vmm) {
+        std::string vmm_err;
+        vmm_a = vmm::vmm_alloc_peer(a, {b}, kProbeBytes, vmm_err);
+        if (!vmm_a) {
+            if (alloc_failed != nullptr) *alloc_failed = true;
+            reason = "vmm_alloc_peer(src): " + vmm_err;
+            cleanup();
+            return false;
+        }
+        vmm_b = vmm::vmm_alloc_peer(b, {a}, kProbeBytes, vmm_err);
+        if (!vmm_b) {
+            if (alloc_failed != nullptr) *alloc_failed = true;
+            reason = "vmm_alloc_peer(dst): " + vmm_err;
+            cleanup();
+            return false;
+        }
+        d_a = reinterpret_cast<uint32_t*>(vmm_a.data());
+        d_b = reinterpret_cast<uint32_t*>(vmm_b.data());
+    }
     {
         const OnDevice on_a(a);
-        cudaError_t e = cudaMalloc(&d_a, kProbeBytes);
-        if (e != cudaSuccess) return fail_cuda("cudaMalloc(src)", e);
-        e = cudaStreamCreateWithFlags(&st_a, cudaStreamNonBlocking);
+        if (!use_vmm) {
+            const cudaError_t e = cudaMalloc(&d_a, kProbeBytes);
+            if (e != cudaSuccess) return fail_cuda("cudaMalloc(src)", e);
+        }
+        const cudaError_t e = cudaStreamCreateWithFlags(&st_a, cudaStreamNonBlocking);
         if (e != cudaSuccess) return fail_cuda("cudaStreamCreateWithFlags(a)", e);
     }
     {
         const OnDevice on_b(b);
-        cudaError_t e = cudaMalloc(&d_b, kProbeBytes);
-        if (e != cudaSuccess) return fail_cuda("cudaMalloc(dst)", e);
-        e = cudaStreamCreateWithFlags(&st_b, cudaStreamNonBlocking);
+        if (!use_vmm) {
+            const cudaError_t e = cudaMalloc(&d_b, kProbeBytes);
+            if (e != cudaSuccess) return fail_cuda("cudaMalloc(dst)", e);
+        }
+        const cudaError_t e = cudaStreamCreateWithFlags(&st_b, cudaStreamNonBlocking);
         if (e != cudaSuccess) return fail_cuda("cudaStreamCreateWithFlags(b)", e);
     }
 
@@ -288,8 +323,10 @@ bool enable_pair_locked(int from, int to, bool* driver_can) {
     }
 
     std::string reason;
-    if (!verify_peer_link(from, to, reason)) {
+    if (!verify_peer_link(from, to, /*use_vmm=*/false, reason)) {
         disable_pair_both_ways_locked(from, to);
+        g_vmm_pair_state[{from, to}] = PairState::Corrupt;
+        g_vmm_pair_state[{to, from}] = PairState::Corrupt;
         // iommu=pt acts on this kernel's own IOMMU; a guest without one has its cards translated by the host
         const char* hint = platform::iommu_in_use()
                                ? "the kernel option iommu=pt can fix the link"
@@ -305,12 +342,78 @@ bool enable_pair_locked(int from, int to, bool* driver_can) {
     return true;
 }
 
+bool verify_vmm_pair_locked(int from, int to) {
+    if (from < 0 || to < 0 || from == to) return false;
+
+    const auto it = g_vmm_pair_state.find({from, to});
+    if (it != g_vmm_pair_state.end()) return it->second == PairState::Verified;
+
+    const auto leg = g_pair_state.find({from, to});
+    if (leg != g_pair_state.end() && leg->second == PairState::Corrupt) {
+        g_vmm_pair_state[{from, to}] = PairState::Corrupt;
+        return false;
+    }
+
+    int can = 0;
+    if (cudaDeviceCanAccessPeer(&can, from, to) != cudaSuccess || !can) {
+        (void) cudaGetLastError();
+        g_vmm_pair_state[{from, to}] = PairState::Unavailable;
+        return false;
+    }
+    if (!vmm::peer_vmm_supported(from, {to})) {
+        g_vmm_pair_state[{from, to}] = PairState::Unavailable;
+        return false;
+    }
+
+    std::string reason;
+    bool alloc_failed = false;
+    if (!verify_peer_link(from, to, /*use_vmm=*/true, reason, &alloc_failed)) {
+        if (alloc_failed) {
+            g_vmm_pair_state[{from, to}] = PairState::Unavailable;
+            return false;
+        }
+        g_vmm_pair_state[{from, to}] = PairState::Corrupt;
+        g_vmm_pair_state[{to, from}] = PairState::Corrupt;
+        g_pair_state[{from, to}] = PairState::Corrupt;
+        g_pair_state[{to, from}] = PairState::Corrupt;
+        const char* hint = platform::iommu_in_use()
+                               ? "the kernel option iommu=pt can fix the link"
+                               : "in a virtual machine, the host must map each card's memory for the other";
+        basalt::log::warn("basalt",
+                          "GPU %d <-> GPU %d: VMM peer link failed its data check (%s); this pair copies through "
+                          "host memory (%s)",
+                          from, to, reason.c_str(), hint);
+        return false;
+    }
+
+    g_vmm_pair_state[{from, to}] = PairState::Verified;
+    return true;
+}
+
 }  // namespace
 
 bool enable_peer_access_pair(int from, int to) {
     if (from < 0 || to < 0 || from == to) return false;
     std::lock_guard<std::mutex> lk(g_p2p_mu);
     return enable_pair_locked(from, to, nullptr);
+}
+
+bool verify_vmm_peer_pair(int from, int to) {
+    if (from < 0 || to < 0 || from == to) return false;
+    std::lock_guard<std::mutex> lk(g_p2p_mu);
+    return verify_vmm_pair_locked(from, to);
+}
+
+bool can_access_peer_vmm(int from, int to) {
+    return verify_vmm_peer_pair(from, to);
+}
+
+PeerAccessMode peer_access_mode(int from, int to) {
+    if (from < 0 || to < 0 || from == to) return PeerAccessMode::None;
+    std::lock_guard<std::mutex> lk(g_p2p_mu);
+    if (verify_vmm_pair_locked(from, to)) return PeerAccessMode::PeerVmm;
+    if (enable_pair_locked(from, to, nullptr)) return PeerAccessMode::Legacy;
+    return PeerAccessMode::None;
 }
 
 bool can_access_peer(int from, int to) {
@@ -348,6 +451,7 @@ void reject_peer_pair_for_test(int a, int b) {
             (void) cudaGetLastError();
         }
         g_pair_state[{from, to}] = PairState::Corrupt;
+        g_vmm_pair_state[{from, to}] = PairState::Corrupt;
     };
     disable_if_verified(a, b);
     disable_if_verified(b, a);
