@@ -948,6 +948,45 @@ int main() {
         CHECK(g.allow(0, 15, 0, 6, false));
     }
 
+    // layer_slots_by_bytes: recency-cache slot floor, static-expert marginal pricing, and tight-budget shrink
+    {
+        CHECK(layer_slots_by_bytes({}, 4096).slots.empty());
+        // Skewed mixed-bpw: heavy cold layer (200 B/slot) vs light hot layer (50 B/slot), recent_n = 4 (floor = 6).
+        const std::vector<LayerSlotSpec> mixed = {
+            {200, 16, 4, {0.05, 0.04, 0.03, 0.02, 0.01, 0.01, 0.01, 0.01}},
+            {50, 16, 4, {0.40, 0.25, 0.15, 0.10, 0.05, 0.03, 0.01, 0.01}},
+        };
+        const LayerSlotPlan p = layer_slots_by_bytes(mixed, 1800);   // floors = 6*200 + 6*50 = 1500, +300 surplus
+        CHECK(p.slots[0] == 6 && p.recent[0] == 4);                  // heavy layer protected at recent_n + 2
+        CHECK(p.slots[1] == 12 && p.recent[1] == 4);                 // surplus goes to light hot layer
+        CHECK(p.slots == layer_slots_by_bytes(mixed, 1800).slots);   // deterministic
+        CHECK(layer_slots_by_bytes(mixed, 100000).slots == std::vector<int>({16, 16}));   // caps at n_expert
+
+        // Marginal static-expert pricing: at k = recent_n + 2 = 6, share[k - 1 - recent_n] = share[1] picks layer 0
+        // (0.30 > 0.09) whereas naive share[6] would pick layer 1 (0.04 > 0.01).
+        const std::vector<LayerSlotSpec> priced = {
+            {100, 16, 4, {0.50, 0.30, 0.02, 0.02, 0.02, 0.02, 0.01, 0.01}},
+            {100, 16, 4, {0.10, 0.09, 0.08, 0.07, 0.06, 0.05, 0.04, 0.03}},
+        };
+        const LayerSlotPlan pp = layer_slots_by_bytes(priced, 1300);   // 1200 floors + 1 extra slot
+        CHECK(pp.slots[0] == 7 && pp.slots[1] == 6 && pp.recent[0] == 4 && pp.recent[1] == 4);
+
+        // Tight budget (< sum of floors = 1800): gracefully shrinks recent_n to min(recent_n, max(0, slots - 2)),
+        // preserving >= 1 dynamic slot + 1 spare on every layer with >= 3 slots.
+        const std::vector<LayerSlotSpec> tight = {
+            {200, 16, 4, {0.20, 0.15, 0.10, 0.05, 0.04, 0.03, 0.02, 0.01}},
+            {100, 16, 4, {0.25, 0.20, 0.15, 0.10, 0.05, 0.03, 0.02, 0.01}},
+        };
+        const LayerSlotPlan pt = layer_slots_by_bytes(tight, 1100);
+        CHECK((uint64_t) pt.slots[0] * 200 + (uint64_t) pt.slots[1] * 100 <= 1100);
+        for (size_t l = 0; l < tight.size(); ++l) {
+            CHECK(pt.recent[l] == std::min(tight[l].recent_n, std::max(0, pt.slots[l] - 2)));
+            if (pt.slots[l] >= 3) CHECK(pt.recent[l] >= 1 && pt.slots[l] - pt.recent[l] >= 2);
+        }
+        const LayerSlotPlan p0 = layer_slots_by_bytes(tight, 0);
+        CHECK(p0.slots == std::vector<int>({0, 0}) && p0.recent == std::vector<int>({0, 0}));
+    }
+
     if (g_fail) return 1;
     std::printf("tier_policy_test: ok\n");
     return 0;
