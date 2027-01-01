@@ -5,6 +5,7 @@
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/deepseek41/attn.hpp"
 #include "basalt/models/deepseek41/attn_index.hpp"
+#include "models/deepseek41/multi_attn_plan.hpp"
 #include "test_util.hpp"
 
 #include <cuda_fp16.h>
@@ -372,6 +373,140 @@ int main() {
             ba.out = out_b32.p;
             sparse_mqa_batch(ba, 32, ws32.p, nullptr);
         }, 100), bytes);
+    }
+    // Single-launch multi-conversation SWA attention (MaPlan: gather -> kv_write -> swa_multi_attn -> scatter)
+    for (LatentType wt : {LatentType::Fp8, LatentType::F16}) {
+        constexpr int kConvs = 5;
+        const int nr[kConvs] = {2, 4, 3, 6, 1};
+        const int64_t p0s[kConvs] = {0, 126, 135, 500, 17};
+        int row0[kConvs], R = 0;
+        for (int i = 0; i < kConvs; ++i) { row0[i] = R; R += nr[i]; }
+        std::vector<int32_t> seq_ids((size_t) R), qpos((size_t) R);
+        std::vector<int64_t> pos64((size_t) R);
+        for (int i = 0; i < kConvs; ++i) {
+            for (int t = 0; t < nr[i]; ++t) {
+                seq_ids[(size_t) (row0[i] + t)] = i;
+                pos64[(size_t) (row0[i] + t)] = p0s[i] + t;
+                qpos[(size_t) (row0[i] + t)] = (int32_t) (p0s[i] + t);
+            }
+        }
+        MaPlan plan;
+        v.expect(MaPlan::build(seq_ids.data(), pos64.data(), R, plan), "MaPlan::build R=16");
+        const int rb = wt == LatentType::Fp8 ? kWinRowBytes : kAttnHeadDim * 2;
+        const RopeTable rope = rope_table_window();
+        std::vector<float> freq(kRopePairs);
+        for (int i = 0; i < kRopePairs; ++i) freq[(size_t) i] = rope.step[i];
+        auto q = dstest::randn((size_t) R * kAttnHeads * kAttnHeadDim, wt == LatentType::Fp8 ? 301u : 401u, 0.6f);
+        auto kv_raw = dstest::randn((size_t) R * kLatent, wt == LatentType::Fp8 ? 302u : 402u, 1.0f);
+        auto norm_w = dstest::randn(kLatent, wt == LatentType::Fp8 ? 303u : 403u, 1.0f);
+        auto sinks = dstest::randn(kAttnHeads, wt == LatentType::Fp8 ? 304u : 404u, 1.0f);
+        std::deque<Dev<uint8_t>> rings;
+        std::vector<std::vector<uint8_t>> rings_init((size_t) kConvs);
+        std::deque<Dev<int32_t>> ddpos;
+        for (int i = 0; i < kConvs; ++i) {
+            auto w_raw = dstest::randn((size_t) kWindowSlots * kAttnHeadDim, 500u + (uint32_t) i);
+            rings_init[(size_t) i] = device_rows(w_raw, wt);
+            rings.emplace_back(rings_init[(size_t) i]);
+            std::vector<int32_t> dp(4 * kMaxT, 0);
+            for (int t = 0; t < nr[i]; ++t) {
+                const int32_t p = (int32_t) (p0s[i] + t);
+                dp[t] = p;
+                dp[kMaxT + t] = std::max(0, p - (kAttnWindow - 1));
+                dp[2 * kMaxT + t] = p - dp[kMaxT + t] + 1;
+                dp[3 * kMaxT + t] = 0;
+            }
+            ddpos.emplace_back(dp);
+        }
+        Dev<float> dq(q), dkv_raw(kv_raw), dnorm_w(norm_w), dfreq(freq), dsinks(sinks);
+        Dev<float> out_ma((size_t) R * kAttnHeads * kAttnHeadDim), out_ref((size_t) R * kAttnHeads * kAttnHeadDim);
+        Dev<float> ws_ref(sparse_mqa_workspace_floats(kMaxT, 0));
+        Dev<int32_t> dqpos(qpos);
+        Dev<uint8_t> dscratch((size_t) kSwaMultiScratchRows * rb);
+
+        SwaMultiKvArgs kv_args;
+        kv_args.n_rows = R; kv_args.n_runs = plan.n_runs; kv_args.win = plan.win;
+        kv_args.win_cap = kWindowSlots; kv_args.win_type = wt; kv_args.scratch = dscratch.p;
+        for (int u = 0; u < plan.n_runs; ++u) {
+            const MaRun& r = plan.runs[u];
+            kv_args.runs[u] = {rings[(size_t) r.seq].p, r.r0, r.n, r.p0, r.e0};
+            for (int k = 0; k < r.n; ++k) kv_args.row_run[r.r0 + k] = (uint8_t) u;
+        }
+        for (int t = 0; t < R; ++t) kv_args.dst[t] = plan.dst[t];
+
+        SwaMultiAttnArgs sa;
+        sa.n_rows = R; sa.q = dq.p; sa.scratch_kv = dscratch.p; sa.win_type = wt;
+        sa.sinks = dsinks.p; sa.qpos = dqpos.p; sa.rope = rope; sa.out = out_ma.p;
+        for (int t = 0; t < R; ++t) { sa.win0[t] = plan.win0[t]; sa.nwin[t] = plan.nwin[t]; }
+
+        cudaStream_t st;
+        cudaStreamCreate(&st);
+        swa_multi_gather(kv_args, st);
+        swa_multi_kv_write(dkv_raw.p, dnorm_w.p, dqpos.p, R, 1e-20f, dfreq.p, kv_args, st);
+        swa_multi_attn(sa, st);
+        swa_multi_scatter(kv_args, st);
+
+        const size_t q8_bytes = basalt::kernels::native_q8_1_bytes(kAttnHeads * kAttnHeadDim, R);
+        Dev<uint8_t> dq8_ref(q8_bytes), dq8_ma(q8_bytes);
+        basalt::kernels::native_quantize_q8_1(out_ma.p, dq8_ref.p, kAttnHeads * kAttnHeadDim, R, st);
+        {
+            SwaMultiAttnArgs sq = sa;
+            sq.out = nullptr; sq.xq_out = dq8_ma.p;
+            swa_multi_attn(sq, st);
+        }
+        // Reference: per-segment sparse_mqa on the scatter-committed rings.
+        for (int i = 0; i < kConvs; ++i) {
+            MqaArgs a;
+            a.n_tokens = nr[i];
+            a.q = dq.p + (size_t) row0[i] * kAttnHeads * kAttnHeadDim;
+            a.win = rings[(size_t) i].p; a.win_type = wt; a.win_cap = kWindowSlots;
+            a.win_start = ddpos[(size_t) i].p + kMaxT; a.win_n = ddpos[(size_t) i].p + 2 * kMaxT;
+            a.sinks = dsinks.p; a.pos = ddpos[(size_t) i].p; a.rope = rope;
+            a.out = out_ref.p + (size_t) row0[i] * kAttnHeads * kAttnHeadDim;
+            sparse_mqa(a, ws_ref.p, st);
+        }
+        dstest::check(cudaStreamSynchronize(st), "swa_multi");
+        const auto h_ma = out_ma.down(), h_ref = out_ref.down();
+        const auto cmp = dstest::compare(h_ma, h_ref, 1e-2);
+        const bool q8_ok = dq8_ref.down() == dq8_ma.down();
+        // Verify scatter-commit wrote exact bytes from scratch[dst[t]] and left untouched slots intact.
+        const auto h_scratch = dscratch.down();
+        bool ring_ok = true;
+        for (int i = 0; i < kConvs && ring_ok; ++i) {
+            const auto h_ring = rings[(size_t) i].down();
+            std::vector<uint8_t> expected = rings_init[(size_t) i];
+            for (int t = 0; t < nr[i]; ++t) {
+                const int gr = row0[i] + t;
+                const int slot = (int) ((p0s[i] + t) % kWindowSlots);
+                std::memcpy(&expected[(size_t) slot * rb], &h_scratch[(size_t) plan.dst[gr] * rb], (size_t) rb);
+            }
+            ring_ok = (h_ring == expected);
+        }
+        const char* tag = wt == LatentType::Fp8 ? "fp8" : "fp16";
+        std::printf("swa_multi 5-conv R=%d %s: max_abs %.2e  rms_rel %.2e  q8=%s  ring_scatter=%s\n",
+                    R, tag, cmp.max_abs, cmp.rms_rel, q8_ok ? "bitwise" : "DIFF", ring_ok ? "exact" : "DIFF");
+        v.expect(cmp.rms_rel < 5e-4 && q8_ok && ring_ok, "swa_multi parity");
+
+        // ABBA microbench: sparse_mqa_batch(ws8) vs single-launch swa_multi_attn (R=16, window-only, fused Q8_1 out)
+        MqaBatchArgs ba;
+        ba.n_rows = R; ba.n_segs = kConvs; ba.pos_stride = kMaxT; ba.win_cap = kWindowSlots;
+        ba.win_type = wt; ba.comp_type = wt == LatentType::Fp8 ? LatentType::Fp4 : LatentType::F16;
+        ba.n_sel = 0; ba.q = dq.p; ba.sel = nullptr; ba.sinks = dsinks.p; ba.qpos = dqpos.p; ba.rope = rope;
+        ba.out = nullptr; ba.xq_out = dq8_ref.p;
+        for (int i = 0; i < kConvs; ++i) {
+            ba.seg[i] = {rings[(size_t) i].p, nullptr, ddpos[(size_t) i].p};
+            for (int t = 0; t < nr[i]; ++t) { ba.row_seg[row0[i] + t] = (uint8_t) i; ba.row_local[row0[i] + t] = (uint8_t) t; }
+        }
+        SwaMultiAttnArgs sq = sa;
+        sq.out = nullptr; sq.xq_out = dq8_ma.p;
+        const double swa_bytes = (double) R * (kAttnWindow * rb + 2 * kAttnHeads * kAttnHeadDim * 4);
+        const double a1 = dstest::bench_us([&] { sparse_mqa_batch(ba, kMaxT, ws_ref.p, nullptr); }, 200);
+        const double b1 = dstest::bench_us([&] { swa_multi_attn(sq, nullptr); }, 200);
+        const double b2 = dstest::bench_us([&] { swa_multi_attn(sq, nullptr); }, 200);
+        const double a2 = dstest::bench_us([&] { sparse_mqa_batch(ba, kMaxT, ws_ref.p, nullptr); }, 200);
+        const double a_med = 0.5 * (a1 + a2), b_med = 0.5 * (b1 + b2);
+        std::printf("bench swa 5-conv R=%d %-4s ABBA: base=%.2f/%.2f (avg %.2f us)  maplan=%.2f/%.2f (avg %.2f us)  speedup=%.2fx  (%.1f GB/s)\n",
+                    R, tag, a1, a2, a_med, b1, b2, b_med, a_med / b_med, swa_bytes / (b_med * 1e3));
+        cudaStreamDestroy(st);
     }
     std::printf(v.failures ? "FAILED\n" : "PASSED\n");
     return v.failures ? 1 : 0;

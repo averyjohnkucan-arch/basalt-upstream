@@ -20,6 +20,7 @@ class ExpertTier;
 namespace basalt::models::deepseek41 {
 
 class DsModel;
+struct MaPlan;
 
 // True for the expert types that run through the EXL3 / STQ kernels.
 inline bool is_exl3_type(int t) {
@@ -142,7 +143,8 @@ public:
     /// sparse attention over its rows [row0[i], row0[i] + n[i]) (each staged by its stage_token). `pos`: the rows'
     /// positions (window_positions). Each row's result is what its session's attention_window gives it.
     virtual bool attention_rows(int layer, int n_segs, LayerOps* const* segs, const int* row0, const int* n, int rows,
-                                const int32_t* pos, const float* x, float* out, void* stream, std::string& err) = 0;
+                                const int32_t* pos, const float* x, float* out, void* stream, std::string& err,
+                                const MaPlan* ma_plan = nullptr) = 0;
     /// Uploads a batch window's row positions (host, `rows` of them) on `stream`; the device array attention_rows reads.
     virtual const int32_t* window_positions(const int32_t* pos, int rows, void* stream) = 0;
     /// The session's own bytes (make_kernel_ops' `extra_fixed`) of the region on this card that lives with the conversation:

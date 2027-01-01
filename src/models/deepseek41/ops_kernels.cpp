@@ -103,6 +103,7 @@ bool KernelOps::shared_scratch() {
             !c->alloc(&c->cws, compress_workspace_bytes()) || !c->alloc((void**) &c->ids, (size_t) R * kTopK * 4) ||
             !c->alloc((void**) &c->idn, (size_t) R * 4) || !c->alloc((void**) &c->cand, (size_t) R * kMaxCandBlocks * 4) ||
             !c->alloc((void**) &c->cand_n, (size_t) R * 4) || !c->alloc((void**) &c->wpos, (size_t) R * 4) ||
+            !c->alloc((void**) &c->swa_kv, (size_t) kSwaMultiScratchRows * win_row_bytes(fmt_)) ||
             !c->alloc((void**) &c->sh_g, (size_t) nf * R * 4) || !c->alloc((void**) &c->sh_u, (size_t) nf * R * 4) ||
             !c->alloc((void**) &c->sh_h, (size_t) nf * R * 4) || !c->alloc(&c->sh_q1, kernels::native_q8_1_bytes(kAttnEmbd, R)) ||
             !c->alloc(&c->sh_q2, kernels::native_q8_1_bytes(nf, R)))
@@ -130,6 +131,7 @@ bool KernelOps::shared_scratch() {
     idn_ = sc_->idn;
     cand_ = sc_->cand;
     cand_n_ = sc_->cand_n;
+    swa_kv_ = sc_->swa_kv;
     sh_g_ = sc_->sh_g;
     sh_u_ = sc_->sh_u;
     sh_h_ = sc_->sh_h;

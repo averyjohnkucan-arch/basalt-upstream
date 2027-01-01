@@ -155,6 +155,65 @@ static_assert(sizeof(MqaBatchArgs) <= 4096, "MqaBatchArgs must fit comfortably i
 /// Runs ragged sparse MQA over `a.n_rows` rows in tiles of at most `ws_cap` rows (workspace sized for `ws_cap`).
 void sparse_mqa_batch(const MqaBatchArgs& a, int ws_cap, float* workspace, void* stream);
 
+// ---- single-launch multi-conversation SWA attention (Project Maya 1.2.16, MIT) ---------------------------------
+
+constexpr int kSwaMultiMaxRows = 16;                                        ///< max batch rows for single-launch SWA
+constexpr int kSwaMultiScratchRows = kSwaMultiMaxRows * (kAttnWindow + 1);  ///< 16 * 129 = 2064 scratch KV rows
+
+/// Contiguous run of rows belonging to one conversation inside a shared SWA scratch KV buffer.
+struct SwaMultiRun {
+    uint8_t* ring = nullptr;   ///< conversation's window ring [win_cap][row_bytes]
+    int32_t r0 = 0;            ///< first batch row in [0, n_rows)
+    int32_t n = 0;             ///< consecutive rows in this run
+    int64_t p0 = 0;            ///< starting absolute token position of row r0
+    int32_t e0 = 0;            ///< starting scratch KV row index: block is [e0, e0 + win + n)
+};
+
+/// Parameters for SWA scratch gather, KV write, and ring scatter-commit.
+struct SwaMultiKvArgs {
+    int n_rows = 0;
+    int n_runs = 0;
+    int win = kAttnWindow;
+    int win_cap = 136;         ///< ring capacity (kWindowSlots)
+    LatentType win_type = LatentType::Fp8;
+    uint8_t* scratch = nullptr;
+    SwaMultiRun runs[kSwaMultiMaxRows] = {};
+    int32_t dst[kSwaMultiMaxRows] = {};       ///< scratch KV row for batch row t's newly projected KV
+    uint8_t row_run[kSwaMultiMaxRows] = {};   ///< run index of batch row t
+};
+static_assert(sizeof(SwaMultiKvArgs) <= 4096, "SwaMultiKvArgs must fit in CUDA kernel parameter space");
+
+/// Single-launch multi-conversation SWA attention across all n_rows <= kSwaMultiMaxRows in one kernel launch
+/// (online softmax over contiguous scratch KV [win0[t], win0[t] + nwin[t]) + sink + inverse RoPE + F32/Q8_1 output).
+struct SwaMultiAttnArgs {
+    int n_rows = 0;
+    const float* q = nullptr;             ///< [n_rows][64][512]
+    const void* scratch_kv = nullptr;     ///< flat scratch KV buffer [scratch_rows][row_bytes]
+    LatentType win_type = LatentType::Fp8;
+    const float* sinks = nullptr;         ///< [64]
+    float scale = 0.044194174f;           ///< 512^-0.5
+    const int32_t* qpos = nullptr;        ///< [n_rows] absolute positions (inverse RoPE)
+    RopeTable rope;
+    float* out = nullptr;                 ///< [n_rows][64][512] (may be null if xq_out set)
+    void* xq_out = nullptr;               ///< optional Q8_1 blocks of out (native_quantize_q8_1 layout)
+    int32_t win0[kSwaMultiMaxRows] = {};  ///< first causal scratch KV row for batch row t
+    int32_t nwin[kSwaMultiMaxRows] = {};  ///< causal window length for batch row t (0..kAttnWindow)
+};
+static_assert(sizeof(SwaMultiAttnArgs) <= 4096, "SwaMultiAttnArgs must fit in CUDA kernel parameter space");
+
+/// Gather each run's min(win, p0) prior ring entries right-aligned into scratch[e0 + win - hist .. e0 + win).
+void swa_multi_gather(const SwaMultiKvArgs& a, void* stream);
+
+/// Project kv_raw -> rms_norm -> RoPE -> pack directly into scratch[dst[t]] for all n_rows in one launch.
+void swa_multi_kv_write(const float* kv_raw, const float* norm_w, const int32_t* pos, int n_rows, float rms_eps,
+                        const float* rope_freq, const SwaMultiKvArgs& a, void* stream);
+
+/// Single-launch multi-conversation SWA attention (1 kernel launch, no intermediate workspace).
+void swa_multi_attn(const SwaMultiAttnArgs& a, void* stream);
+
+/// Scatter-commit each run's newly written KV rows from scratch[dst[t]] back to its conversation's ring.
+void swa_multi_scatter(const SwaMultiKvArgs& a, void* stream);
+
 // ---- grouped output ---------------------------------------------------------------------------------------------
 
 struct AttnOutWeights {
