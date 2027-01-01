@@ -11,6 +11,7 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/mhc.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/route_lossy.hpp"
 #include "basalt/kernels/row_norm.hpp"
 #include "basalt/kernels/router.hpp"
 #include "basalt/platform/file.hpp"  // pread_all, for one embedding row
@@ -111,6 +112,10 @@ bool GlmForward::mlp(int layer, const float* normed, int T, std::string& err) {
         add_shared(T);
         return true;
     }
+    if (layer != mtp_layer() && tier->route_tail_skip() > 0)
+        kernels::route_tail_skip(s->rids, s->rweights, tier->held_tabs(tlayer), T * K, K,
+                                 tier->route_tail_skip(), geo_.n_expert, tier->route_counts(),
+                                 session_.stream(), tier->route_file_frac());
     // The tier takes its ids on the host and its CPU pool reads the activation there, so the router's ids and weights
     // and this window's rows come across once per layer. What each side writes stays where it was written: the pool's
     // rows in the pinned block, the card's in `ex_rows_`, and one kernel per block sums the two.

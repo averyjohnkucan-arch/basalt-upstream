@@ -19,6 +19,7 @@
 
 #include "basalt/core/diag.hpp"
 #include "basalt/core/kv_floor.hpp"
+#include "basalt/core/model_file.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/flags.hpp"
 #include "basalt/program/glm_forms.hpp"
@@ -62,7 +63,18 @@ public:
         if (o.kv_floor != 0)
             basalt::log::info("basalt glm5next", "--kv-pool %s: the KV of the whole --max-context is allocated at start and held, so the floor is held already",
                               core::kv_floor_text(o.kv_floor).c_str());
-        return std::nullopt;
+        int top_k = 0;
+        if (o.route.tail_skip != 0 || o.route.prior != 0.0f) {
+            core::ModelFile file;
+            std::string err;
+            if (!o.model_path.empty() && file.open(o.model_path, err) && file.load_meta(err)) {
+                const core::Json* kv = file.meta().get("gguf_kv");
+                const core::Json* used = kv ? kv->get("glm5-next.expert_used_count") : nullptr;
+                top_k = used ? (int) used->num() : 0;
+            }
+            if (top_k <= 0) top_k = 8;
+        }
+        return model::finish_route_flags(o, top_k, 0.0f, "basalt glm5next");
     }
 
     model::TokenizerSpec tokenizer_spec() const override { return {"tokenizer.ggml.tokens", "glm5next"}; }

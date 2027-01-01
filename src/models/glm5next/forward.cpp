@@ -569,6 +569,8 @@ bool GlmForward::run(int seq, const int32_t* tokens, int n_tokens, int64_t pos, 
             tier->settle();   // a prompt reads the places, so the copies land first
             prompt_->chunk_begin(n_tokens);
             chunk_guard.pm = prompt_;
+        } else if (tier->route_lossy()) {
+            tier->publish_held(session_.stream());
         }
     }
     Scratch* s = s_;
