@@ -471,6 +471,41 @@ native_gu2_kernel(const unsigned long long* __restrict__ grp_ptr,
                                  up, s_grid, lane);
 }
 
+// Persistent-grid variant of native_gu2_kernel for IQ1_S: each persistent CTA stages the 8 KiB codebook into shared
+// memory once on its first live work item, then loops over (bx, group) items without in-loop integer division.
+template<int TG, int KC = 80>
+__global__ void __launch_bounds__(256, KC == 160 ? 2 : 1)
+native_gu2_iq1_persistent_kernel(const unsigned long long* __restrict__ grp_ptr,
+                                 const int32_t* __restrict__ grp_start,
+                                 const int32_t* __restrict__ n_groups,
+                                 const int32_t* __restrict__ ent_tok,
+                                 const block_q8_1* __restrict__ xq,
+                                 NativeExpertLayout L,
+                                 float* __restrict__ gate,
+                                 float* __restrict__ up,
+                                 int nbx, int stride_g, int stride_bx) {
+    pdl_launch_dependents();
+    const int ng = *n_groups;
+    int g = (int) blockIdx.x / nbx;
+    if (g >= ng) return;
+    int bx = (int) blockIdx.x - g * nbx;
+    __shared__ alignas(16) uint32_t s_grid_buf[gu2::Fmt2<TG>::kGridWords];
+    const uint32_t* s_grid = gu2::stage_grid<TG>(s_grid_buf, threadIdx.x);
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    while (g < ng) {
+        const int row = bx * GU2_ROWS + 2 * warp;
+        if (row < 2 * L.n_ff)
+            gu2::pair_gu<TG, TG, KC>((const uint8_t*) grp_ptr[g], row, grp_start[g], grp_start[g + 1], ent_tok, xq, L,
+                                     gate, up, s_grid, lane);
+        bx += stride_bx;
+        g += stride_g;
+        if (bx >= nbx) {
+            bx -= nbx;
+            ++g;
+        }
+    }
+}
+
 // whether native_gu2_kernel<.., KC> takes L's gate/up rows: KC calls a row (32 KC values), an even n_ff, 4-byte
 // aligned rows
 __host__ __device__ inline bool gu2_usable(const NativeExpertLayout& L, int kc = 80) {

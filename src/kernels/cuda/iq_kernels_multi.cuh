@@ -260,6 +260,49 @@ __global__ void __launch_bounds__(256) native_gu_kernel(const unsigned long long
 // so 6 takes such windows in one pass; 8 would take ~64-80 registers.
 constexpr int GRP_NC = 6;
 
+template<int TG, bool STAGE_GRID, int KC, int NC_MAX = GRP_NC>
+__device__ __forceinline__ void gu_multi_group_row(const unsigned long long* __restrict__ grp_ptr,
+                                                   const int32_t* __restrict__ grp_start,
+                                                   const int32_t* __restrict__ ent_tok,
+                                                   const block_q8_1* __restrict__ xq, const NativeExpertLayout& L,
+                                                   float* __restrict__ gate, float* __restrict__ up,
+                                                   const uint32_t* __restrict__ s_grid, int g, int row, int nb, int xb,
+                                                   int lane) {
+    const bool is_up = row >= L.n_ff;
+    const int r = is_up ? row - (int) L.n_ff : row;
+    const size_t w_off = (is_up ? L.up_off : 0) + (size_t) r * L.gu_row;
+    float* dst = is_up ? up : gate;
+    const uint8_t* wr = (const uint8_t*) grp_ptr[g] + w_off;
+    const int e0 = grp_start[g], e1 = grp_start[g + 1];
+    [[maybe_unused]] const float sc = expert_out_scale<TG>(grp_ptr[g], L, is_up ? 1 : 0);
+    for (int e = e0; e < e1; e += NC_MAX) {
+        const int n = min(NC_MAX, e1 - e);
+        if (n == 1) {
+            const int off1[1] = { ent_tok[e] * xb };
+            float s1[1];
+            row_dot_multi<TG, 1, true, STAGE_GRID, KC>(wr, xq, off1, 1, nb, lane, s1, s_grid);
+            tail_scale<TG>(s1, sc);
+            if (lane == 0) dst[(size_t) e * L.n_ff + r] = s1[0];
+        } else if (n == 2) {
+            const int off2[2] = { ent_tok[e] * xb, ent_tok[e + 1] * xb };
+            float s2[2];
+            row_dot_multi<TG, 2, true, STAGE_GRID, KC>(wr, xq, off2, 2, nb, lane, s2, s_grid);
+            tail_scale<TG>(s2, sc);
+            if (lane < 2) dst[(size_t) (e + lane) * L.n_ff + r] = lane == 0 ? s2[0] : s2[1];
+        } else {
+            int off[NC_MAX];
+#pragma unroll
+            for (int c = 0; c < NC_MAX; ++c) off[c] = ent_tok[e + min(c, n - 1)] * xb;
+            float s[NC_MAX];
+            row_dot_multi<TG, NC_MAX, false, STAGE_GRID, KC>(wr, xq, off, n, nb, lane, s, s_grid);
+            tail_scale<TG>(s, sc);
+#pragma unroll
+            for (int c = 0; c < NC_MAX; ++c)
+                if (c < n && lane == c) dst[(size_t) (e + c) * L.n_ff + r] = s[c];
+        }
+    }
+}
+
 // KC > 0: rows of KC calls (row_dot_multi's KC), and when every group has its own block row (no group stride) the
 // dependents (the SwiGLU, then down) are let in at the start, so their launches and down's weight prefetch overlap the
 // last wave; with the stride the waiting blocks would hold their slots through several waves.
@@ -280,41 +323,35 @@ __global__ void __launch_bounds__(256) native_gu_multi_kernel(const unsigned lon
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row = blockIdx.x * GU_ROWS + warp;             // 0 .. 2*n_ff
     if (row >= 2 * L.n_ff) return;
-    const bool is_up = row >= L.n_ff;
-    const int r = is_up ? row - (int) L.n_ff : row;
-    const size_t w_off = (is_up ? L.up_off : 0) + (size_t) r * L.gu_row;
     const int nb = (int) (L.n_embd / Fmt<TG>::qk), xb = (int) (L.n_embd / 32);
-    float* dst = is_up ? up : gate;
     for (int g = blockIdx.y; g < ng; g += gridDim.y) {   // the group stride, as native_gu_kernel
-        const uint8_t* wr = (const uint8_t*) grp_ptr[g] + w_off;
-        const int e0 = grp_start[g], e1 = grp_start[g + 1];
-        [[maybe_unused]] const float sc = expert_out_scale<TG>(grp_ptr[g], L, is_up ? 1 : 0);
-        for (int e = e0; e < e1; e += GRP_NC) {
-            const int n = min(GRP_NC, e1 - e);
-            if (n == 1) {
-                const int off1[1] = { ent_tok[e] * xb };
-                float s1[1];
-                row_dot_multi<TG, 1, true, STAGE_GRID, KC>(wr, xq, off1, 1, nb, lane, s1, s_grid);
-                tail_scale<TG>(s1, sc);
-                if (lane == 0) dst[(size_t) e * L.n_ff + r] = s1[0];
-            } else if (n == 2) {
-                const int off2[2] = { ent_tok[e] * xb, ent_tok[e + 1] * xb };
-                float s2[2];
-                row_dot_multi<TG, 2, true, STAGE_GRID, KC>(wr, xq, off2, 2, nb, lane, s2, s_grid);
-                tail_scale<TG>(s2, sc);
-                if (lane < 2) dst[(size_t) (e + lane) * L.n_ff + r] = s2[lane];
-            } else {
-                int off[GRP_NC];
-#pragma unroll
-                for (int c = 0; c < GRP_NC; ++c) off[c] = ent_tok[e + min(c, n - 1)] * xb;
-                float s[GRP_NC];
-                row_dot_multi<TG, GRP_NC, false, STAGE_GRID, KC>(wr, xq, off, n, nb, lane, s, s_grid);
-                tail_scale<TG>(s, sc);
-#pragma unroll
-                for (int c = 0; c < GRP_NC; ++c)
-                    if (c < n && lane == c) dst[(size_t) (e + c) * L.n_ff + r] = s[c];
-            }
-        }
+        gu_multi_group_row<TG, STAGE_GRID, KC>(grp_ptr, grp_start, ent_tok, xq, L, gate, up, s_grid, g, row, nb, xb,
+                                               lane);
+    }
+}
+
+// Persistent-grid variant of native_gu_multi_kernel for IQ1_S / IQ1_M: each persistent CTA stages the 8 KiB
+// iq1s_grid_gpu codebook into shared memory once on its first live work item, then loops over (bx, group) items.
+template<int TG>
+__global__ void __launch_bounds__(256, 3) native_gu_multi_iq1_persistent_kernel(
+    const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
+    const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_tok, const block_q8_1* __restrict__ xq,
+    NativeExpertLayout L, float* __restrict__ gate, float* __restrict__ up) {
+    const int ng = *n_groups;
+    const int nbx = (int) ((2 * L.n_ff + GU_ROWS - 1) / GU_ROWS);
+    const int total_items = nbx * ng;
+    if ((int) blockIdx.x >= total_items) return;
+    __shared__ alignas(16) uint32_t s_grid_buf[IqGridWords<TG, true>::value];
+    const uint32_t* s_grid = stage_iq_grid<TG, true>(s_grid_buf, threadIdx.x, 256);
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int nb = (int) (L.n_embd / Fmt<TG>::qk), xb = (int) (L.n_embd / 32);
+    for (int item = (int) blockIdx.x; item < total_items; item += (int) gridDim.x) {
+        const int bx = item % nbx;
+        const int g = item / nbx;
+        const int row = bx * GU_ROWS + warp;
+        if (row < 2 * L.n_ff)
+            gu_multi_group_row<TG, true, 0, 4>(grp_ptr, grp_start, ent_tok, xq, L, gate, up, s_grid, g, row, nb, xb,
+                                               lane);
     }
 }
 
