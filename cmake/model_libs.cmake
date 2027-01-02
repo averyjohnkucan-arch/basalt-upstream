@@ -608,6 +608,7 @@ add_library(model_glm5next STATIC src/models/glm5next/adapter.cpp src/models/glm
                                   src/models/glm5next/cache_buf.cpp
                                   src/models/glm5next/session.cpp
                                   src/models/glm5next/prompt_moe.cpp
+                                  src/models/glm5next/supersweep.cpp
                                   src/models/glm5next/forward.cpp
                                   src/models/glm5next/forward_attn.cpp
                                   src/models/glm5next/forward_mlp.cpp
@@ -706,6 +707,10 @@ if(BUILD_TESTING)
   add_executable(glm5next_prefill_plan_test src/models/glm5next/prefill_plan_test.cpp)
   target_include_directories(glm5next_prefill_plan_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
   basalt_cpu_test(NAME glm5next_prefill_plan_test COMMAND glm5next_prefill_plan_test)
+  # SuperSweep-LM eligibility, host-RAM budgeting, global CSR, and launch grouping (no GPU)
+  add_executable(glm5next_supersweep_plan_test src/models/glm5next/supersweep_plan_test.cpp)
+  target_include_directories(glm5next_supersweep_plan_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  basalt_cpu_test(NAME glm5next_supersweep_plan_test COMMAND glm5next_supersweep_plan_test)
   # cache sizing from geometry (pure arithmetic, no GPU)
   add_executable(glm5next_cache_test tests/models/glm5next/cache_test.cpp)
   target_include_directories(glm5next_cache_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})

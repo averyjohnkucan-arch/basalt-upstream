@@ -142,6 +142,82 @@
         }
     }
 
+    // --- SuperSweep-LM parity (host-pinned layer-major prefill vs chunk-major): exercises both N = 2*C (32 tokens,
+    //     GPU-resident accumulator) and N = 3*C + 11 (59 tokens, streaming host accumulator + non-aligned tail >
+    //     kExpertRows so chunk-major also runs PromptMoe MMQ on the tail chunk) with mixed VRAM + RAM spilling
+    //     (diag_tier_vram = 8), checking prefill logits AND the following decode step.
+    {
+        constexpr int kC = 16;
+        const int lengths[2] = {2 * kC, 3 * kC + 11};
+        for (int len : lengths) {
+            std::vector<int32_t> toks((size_t) len + 1);
+            for (int i = 0; i <= len; ++i) toks[(size_t) i] = (i * 7 + 1) % vocab;
+
+            auto run_case = [&](bool use_supersweep, std::vector<float>& pre_logits, std::vector<float>& dec_logits) {
+                basalt::models::glm5next::GlmModel sm;
+                basalt::core::LoadPlan splan;
+                std::vector<std::unique_ptr<basalt::model::ModelSession>> sss;
+                basalt::model::LoadRequest lr;
+                lr.paths = {path};
+                lr.diag_tier_vram = 8;
+                std::string serr;
+                if (!sm.plan(lr, splan, sss).ok() || !basalt::core::Loader{}.run(splan, serr) ||
+                    !sm.attach(lr, sss).ok() || sss.empty())
+                    return false;
+                auto* ps = static_cast<basalt::models::glm5next::GlmSession*>(sss[0].get());
+                auto* pf = ps->forward(serr);
+                if (!pf || !pf->prompt_moe()) return false;
+                ps->caches().reset(0, ps->stream());
+                if (use_supersweep) {
+                    if (pf->run_supersweep(0, toks.data(), len, 0, kC, serr) !=
+                        basalt::models::glm5next::GlmForward::SuperSweepStatus::Ok)
+                        return false;
+                } else {
+                    for (int off = 0; off < len; off += kC) {
+                        const int piece = std::min(kC, len - off);
+                        if (!pf->run(0, toks.data() + off, piece, off, serr)) return false;
+                    }
+                }
+                pre_logits.assign((size_t) vocab, 0.f);
+                if (!pf->copy_logits(pre_logits.data(), serr)) return false;
+                // One decode step right after prefill to verify KDA + MLA + DSA indexer cache parity.
+                if (!pf->run(0, toks.data() + len, 1, len, serr)) return false;
+                dec_logits.assign((size_t) vocab, 0.f);
+                return pf->copy_logits(dec_logits.data(), serr);
+            };
+
+            std::vector<float> ref_pre, ref_dec, ss_pre, ss_dec;
+            const bool ok_ref = run_case(false, ref_pre, ref_dec);
+            const bool ok_ss = run_case(true, ss_pre, ss_dec);
+            const std::string tag = "SuperSweep-LM N=" + std::to_string(len);
+            check(ok_ref && ok_ss, (tag + " both chunk-major and supersweep run").c_str());
+            if (ok_ref && ok_ss) {
+                auto rel_err = [&](const std::vector<float>& a, const std::vector<float>& b) {
+                    double sd = 0.0, sq = 0.0;
+                    for (int i = 0; i < vocab; ++i) {
+                        const double d = (double) a[(size_t) i] - (double) b[(size_t) i];
+                        sd += d * d;
+                        sq += (double) a[(size_t) i] * (double) a[(size_t) i];
+                    }
+                    return std::sqrt(sd / std::max(sq, 1e-30));
+                };
+                const double pre_rel = rel_err(ref_pre, ss_pre);
+                const double dec_rel = rel_err(ref_dec, ss_dec);
+                check(all_finite(ss_pre) && all_finite(ss_dec), (tag + " logits are finite").c_str());
+                check(pre_rel < 1e-5 && argmax(ref_pre) == argmax(ss_pre),
+                      (tag + " prefill logits match chunk-major").c_str());
+                if (pre_rel >= 1e-5 || argmax(ref_pre) != argmax(ss_pre))
+                    std::printf("  %s prefill rel=%.3e argmax ref=%d ss=%d\n", tag.c_str(), pre_rel, argmax(ref_pre),
+                                argmax(ss_pre));
+                check(dec_rel < 1e-5 && argmax(ref_dec) == argmax(ss_dec),
+                      (tag + " post-prefill decode logits match chunk-major").c_str());
+                if (dec_rel >= 1e-5 || argmax(ref_dec) != argmax(ss_dec))
+                    std::printf("  %s decode rel=%.3e argmax ref=%d ss=%d\n", tag.c_str(), dec_rel, argmax(ref_dec),
+                                argmax(ss_dec));
+            }
+        }
+    }
+
     // The public start currently owns one slot; a second same-model session exercises the copy contract directly.
     {
         std::string ce;

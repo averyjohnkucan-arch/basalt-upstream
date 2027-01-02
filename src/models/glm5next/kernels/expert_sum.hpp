@@ -33,6 +33,11 @@ void weighted_sum_block(const RowPtrs& rows, const float* w, int n_tokens, int K
 void weighted_sum_map(const float* rows, const int32_t* map, const float* w, int n_tokens, int K, int n, float* out,
                       cudaStream_t stream);
 
+/// dst[tok[r]][i] += w[r] * src[r][i] for r < n_rows, i < n. Caller guarantees all non-negative tok[0..n_rows) are
+/// distinct (e.g. one expert's routed tokens in a SuperSweep launch), so the accumulation is deterministic without atomics.
+void scatter_weighted_add(const float* src, const int32_t* tok, const float* w, int n_rows, int n, float* dst,
+                          cudaStream_t stream);
+
 /// The grouped experts of one block, in the shape kernels::native_expert_grouped reads: group g's blob sits at the
 /// device address ptr[g] and covers the entries [start[g], start[g + 1]); entry e reads token tok[e]'s q8_1 activation
 /// and writes row dst[e] of the kernel's output. The counts are read on the device.

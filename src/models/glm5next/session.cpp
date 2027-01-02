@@ -8,8 +8,11 @@
 #include "models/glm5next/session.hpp"
 
 #include "basalt/log.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/core/expert_tier.hpp"          // lend(), the card room a window borrows back from the tier's copies
 #include "basalt/core/tier_reports.hpp"
+#include "basalt/platform/memory.hpp"
+#include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/program/expert_spill.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/core/device_copy.hpp"          // device_copy, a parked conversation's cells
@@ -23,6 +26,7 @@
 #include "models/glm5next/model.hpp"
 #include "models/glm5next/prefill_plan.hpp"
 #include "models/glm5next/prompt_moe.hpp"
+#include "models/glm5next/supersweep_plan.hpp"
 
 #include <cuda_runtime.h>
 
@@ -667,6 +671,53 @@ model::Result GlmSession::prefill_chunk(const model::PrefillRequest& r) {
     std::string err;
     GlmForward* f = forward(err);
     if (!f) return {model::Status::Error, err};
+    // Check SuperSweep-LM eligibility before opening the expert ring so VRAM homes are not evicted unnecessarily.
+    if (basalt::core::exp_flag("supersweep", 1) != 0 && f->prompt_moe() && model_.tier()) {
+        const int pre_cap = window_cap();
+        if (pre_cap > kExpertRows && r.n_tokens > pre_cap) {
+            core::ExpertTier* t = model_.tier();
+            t->settle();
+            supersweep::EligibilityInput in;
+            in.geo = model_.geo();
+            in.n_tokens = r.n_tokens;
+            in.chunk_cap = pre_cap;
+            in.min_chunk_for_prompt_moe = kExpertRows;
+            in.off_card_experts = f->count_off_card_experts();
+            in.flag_enabled = true;
+            in.prompt_moe_ready = true;
+            in.has_peer = t->peer_share() != nullptr;
+            in.has_drafts = f->drafts();
+            bool ram_known = false;
+            in.ram_budget_bytes = platform::ram_budget(&ram_known, /*pinned=*/true);
+            in.ram_known = ram_known;
+            in.gpu_xq_fits = prefill::mmq::q8_bytes(r.n_tokens, model_.geo().n_embd) <=
+                             (size_t) pre_cap * 4u * (size_t) model_.geo().n_embd * sizeof(float);
+            const supersweep::Eligibility elig = supersweep::decide(in);
+            if (elig.use) {
+                if (r.pos == 0) {
+                    caches_.reset(0, stream_);
+                    t->forget_use();
+                }
+                basalt::log::info("basalt glm5next session",
+                                  "supersweep layer-major prefill: %d tokens in %d chunks of %d (%.0f MiB pinned host, "
+                                  "%d off-card experts, gpu_acc=%d gpu_xq=%d)",
+                                  r.n_tokens, elig.chunks, pre_cap, elig.host_bytes / 1048576.0, in.off_card_experts,
+                                  elig.gpu_acc ? 1 : 0, elig.gpu_xq ? 1 : 0);
+                cells_valid_ = std::min(cells_valid_, r.pos);
+                const auto st = f->run_supersweep(0, r.tokens, r.n_tokens, r.pos, pre_cap, err, r.stop);
+                if (st == GlmForward::SuperSweepStatus::Ok) {
+                    if (!r.stop || !r.stop()) {
+                        cells_valid_ = r.pos + r.n_tokens;
+                        if (r.progress) r.progress(r.n_tokens);
+                    }
+                    return {model::Status::Ok, ""};
+                }
+                if (st == GlmForward::SuperSweepStatus::Error) return {model::Status::Error, err};
+                basalt::log::info("basalt glm5next session",
+                                  "supersweep host-pinned allocation declined; falling back to chunk-major prefill");
+            }
+        }
+    }
     open_ring(f, std::max(r.total_tokens, r.n_tokens));
     const int cap = window_cap();
     if (cap <= 0)

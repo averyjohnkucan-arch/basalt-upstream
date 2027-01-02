@@ -12,6 +12,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -58,6 +59,17 @@ public:
     /// many of the window's last rows get logits: 1, the pick after the window, is what a plain decode asks for; more is
     /// what a drafted window needs, one pick per row.
     bool run(int seq, const int32_t* tokens, int n_tokens, int64_t pos, std::string& err, int logit_rows = 1);
+
+    /// Outcome of host-pinned layer-major prefill (SuperSweep-LM).
+    enum class SuperSweepStatus { Ok, Fallback, Error };
+
+    /// Layer-major prefill across all `n_tokens` tokens in chunks of `chunk_cap` (1x cold expert sweep per layer).
+    /// Returns `Fallback` without modifying caches if temporary host-pinned buffers cannot be allocated.
+    SuperSweepStatus run_supersweep(int seq, const int32_t* tokens, int n_tokens, int64_t pos, int chunk_cap,
+                                    std::string& err, const std::function<bool()>& stop = nullptr);
+
+    /// Counts routed experts across all model layers that do not currently reside on the main card.
+    int count_off_card_experts() const;
 
     /// The session's device logits into host `out` (n_vocab floats).
     bool copy_logits(float* out, std::string& err);

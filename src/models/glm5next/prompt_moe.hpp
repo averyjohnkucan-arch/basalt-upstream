@@ -89,6 +89,28 @@ public:
     bool routed(int layer, int T, const float* x, const int32_t* ids, const float* w, float clamp, float* out,
                 std::string& err);
 
+    /// Host-pinned and device scratch buffers for one layer's single-sweep SuperSweep-LM MoE pass across all N tokens.
+    struct SuperSweepBuffers {
+        int stage_cap = 0;
+        const float* h_x_moe = nullptr;
+        const int32_t* h_ids = nullptr;
+        const float* h_w = nullptr;
+        float* h_ffn_out = nullptr;
+        int32_t* h_tok_stage[kPromptStages] = {};
+        float* h_w_stage[kPromptStages] = {};
+        float* h_x_stage = nullptr;
+        float* h_out_stage = nullptr;
+        void* d_xq_all = nullptr;
+        size_t d_xq_bytes = 0;
+        float* d_x_launch = nullptr;
+        float* d_launch_out = nullptr;
+        float* d_w_launch = nullptr;
+    };
+
+    /// Single-sweep global MoE across all N tokens of model layer `layer`: sweeps every active expert exactly once and
+    /// writes the weighted routed sum into `buf.h_ffn_out` (queued on the pass's stream when GPU-accumulated).
+    bool routed_supersweep(int layer, int N, const SuperSweepBuffers& buf, float clamp, std::string& err);
+
 private:
     /// The 4-byte units each per-token buffer takes for `tokens` tokens (prefill_plan.hpp bounds the same sum).
     struct Need {
@@ -112,6 +134,9 @@ private:
     /// per-expert device pointers directly (zero-copy VRAM experts + staged non-VRAM experts); otherwise strided `blobs`.
     void products(int il, int T, const uint8_t* blobs, const void* const* w_gu, const void* const* w_d,
                   const int32_t* bounds, int nb, int64_t pos, int64_t rows, int64_t max_rows, float clamp);
+    /// One SuperSweep launch's products (xq1_ already populated) writing [rows, E] into `dst`.
+    void products_supersweep(int il, const uint8_t* blobs, const void* const* w_gu, const void* const* w_d,
+                             const int32_t* bounds, int nb, int64_t rows, int64_t max_rows, float clamp, float* dst);
     /// The second card's rows joined, the map uploaded and the weighted sum queued.
     bool finish(int il, int T, const float* w, float* out, bool peer, std::string& err);
 
