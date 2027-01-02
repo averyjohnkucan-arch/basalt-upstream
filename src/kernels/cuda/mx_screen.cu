@@ -101,7 +101,7 @@ __global__ void __launch_bounds__(32) mx_screen_pick_kernel(int n_tiles, const f
 template <bool MAPPED>
 __global__ void __launch_bounds__(32) mx_screen_pick_partial_kernel(int n_tiles, const float2* __restrict__ part,
                                                                     const int32_t* __restrict__ map,
-                                                                    const Picked* __restrict__ in,
+                                                                    const Picked* in,
                                                                     MxScreenPartial* __restrict__ out) {
     __shared__ px::Final f;
     pdl_launch_dependents();
@@ -122,7 +122,7 @@ __global__ void __launch_bounds__(32) mx_screen_pick_partial_kernel(int n_tiles,
 template <bool MAPPED>
 __global__ void __launch_bounds__(32) mx_screen_pick_topk_kernel(int n_tiles, const float2* __restrict__ part,
                                                                 const int32_t* __restrict__ map,
-                                                                const Picked* __restrict__ in,
+                                                                const Picked* in,
                                                                 MxScreenTopkPartial* __restrict__ out) {
     __shared__ px::Final f;
     pdl_launch_dependents();
