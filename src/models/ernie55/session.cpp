@@ -59,7 +59,7 @@ bool ErnieSession::init(std::string& err) {
 // One card's streams, cuBLAS and MMQ context, rope tables, KV caches, forward scratch and graphs, on its own
 // device (set_card made it current before the call).
 bool ErnieSession::init_card(int card, std::string& err) {
-    if (!ck(cudaStreamCreate(&stream_), "stream", err) ||
+    if (!ck(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "stream", err) ||
         !ck(cudaStreamCreateWithFlags(&copy_stream_, cudaStreamNonBlocking), "copy_stream", err) ||
         !ck(cudaStreamCreateWithFlags(&ra_stream_, cudaStreamNonBlocking), "read-ahead stream", err) ||
         !ck(cudaEventCreateWithFlags(&ra_ev_, cudaEventDisableTiming), "read-ahead event", err) ||

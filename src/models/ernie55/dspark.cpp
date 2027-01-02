@@ -79,7 +79,7 @@ std::unique_ptr<ErnieDsparkDrafter> ErnieDsparkDrafter::plan_load(const ErnieMod
         }
     }
 
-    if (!ck(cudaStreamCreate(&p->stream), "stream", err) ||
+    if (!ck(cudaStreamCreateWithFlags(&p->stream, cudaStreamNonBlocking), "stream", err) ||
         !ck(cudaEventCreateWithFlags(&p->sync_ev, cudaEventDisableTiming), "event", err) ||
         !ck(cudaEventCreateWithFlags(&p->ids_ev, cudaEventDisableTiming), "event", err) ||
         !ck(cudaEventCreateWithFlags(&p->hint_ev, cudaEventDisableTiming), "event", err))

@@ -421,8 +421,9 @@ bool GlmForward::draft(int32_t anchor, int64_t pos, int32_t& id, float& conf, st
     if (err.size()) return false;
     if (!proj(model_.tensor("output.weight"), s->normed, mtp_logits_, 1, geo_.n_vocab, E, err)) return false;
     mtp_host_.resize((size_t) geo_.n_vocab);
-    if (!ck(cudaMemcpy(mtp_host_.data(), mtp_logits_, (size_t) geo_.n_vocab * sizeof(float), cudaMemcpyDeviceToHost),
-            "drafter logits", err))
+    if (!ck(cudaMemcpyAsync(mtp_host_.data(), mtp_logits_, (size_t) geo_.n_vocab * sizeof(float),
+                            cudaMemcpyDeviceToHost, session_.stream()), "drafter logits", err) ||
+        !ck(cudaStreamSynchronize(session_.stream()), "drafter logits sync", err))
         return false;
     const int V = geo_.n_vocab;
     int best = 0;

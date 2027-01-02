@@ -107,7 +107,7 @@ StreamStats stream_bandwidth(const uint8_t* src, uint64_t bytes, uint64_t chunk,
         st.seconds = -1.0;
         return st;
     }
-    cudaStreamCreate(&s);
+    cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking);
 
     // one untimed pass so the first transfer's page-fault and setup cost is not in the measurement
     for (uint64_t off = 0; off + chunk <= bytes; off += chunk) {

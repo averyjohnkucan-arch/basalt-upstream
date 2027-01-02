@@ -233,7 +233,7 @@ bool prompt_split_read(Stage& L, Model& m, SessionState& st, const int32_t* toke
         const core::OnDevice on(L.dev);
         while (L.stage_ev.size() < 2 * (size_t) lc) {
             cudaEvent_t e = nullptr;
-            if (cudaEventCreate(&e) != cudaSuccess) {
+            if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) {
                 err = "cannot create CUDA events";
                 return false;
             }

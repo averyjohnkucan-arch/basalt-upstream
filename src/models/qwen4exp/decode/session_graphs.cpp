@@ -60,7 +60,7 @@ bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionS
         auto capture = [&](bool post, cudaGraphExec_t* out, const char* what, int half = 0,
                            int stage_prefix = 0) -> bool {
             cudaStream_t cs = nullptr;
-            if (cudaStreamCreate(&cs) != cudaSuccess) {
+            if (cudaStreamCreateWithFlags(&cs, cudaStreamNonBlocking) != cudaSuccess) {
                 err = std::string("session_capture: stream create failed");
                 return false;
             }

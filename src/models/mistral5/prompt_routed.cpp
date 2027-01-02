@@ -71,8 +71,10 @@ void PromptPath::routed_measure() {
     if (gbps > 0 && cudaEventCreate(&pass_ev_[0]) == cudaSuccess && cudaEventCreate(&pass_ev_[1]) == cudaSuccess &&
         cudaEventCreate(&link_ev_[0]) == cudaSuccess && cudaEventCreate(&link_ev_[1]) == cudaSuccess &&
         cudaEventCreate(&pass_link_ev_[0]) == cudaSuccess && cudaEventCreate(&pass_link_ev_[1]) == cudaSuccess &&
-        cudaEventCreate(&ahead_ev_) == cudaSuccess && cudaEventCreate(&free_ev_[0]) == cudaSuccess && cudaEventCreate(&free_ev_[1]) == cudaSuccess &&
-        cudaEventCreate(&products_ev_) == cudaSuccess && cudaEventCreate(&behind_ev_) == cudaSuccess) {
+        cudaEventCreateWithFlags(&ahead_ev_, cudaEventDisableTiming) == cudaSuccess &&
+        cudaEventCreate(&free_ev_[0]) == cudaSuccess && cudaEventCreate(&free_ev_[1]) == cudaSuccess &&
+        cudaEventCreate(&products_ev_) == cudaSuccess &&
+        cudaEventCreateWithFlags(&behind_ev_, cudaEventDisableTiming) == cudaSuccess) {
         copy_ms_.probed((double) m_.pack().experts[0].blob_bytes / (gbps * 1e6), all_locked_ ? 0 : held_copy_ms());
         pass_copy_ms_ = copy_ms_.locked;
         choices_.open(g.n_moe, g.n_expert, g.n_used);
