@@ -164,6 +164,7 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
 
 // The session's own window graphs gone (captured again on their next run, at the same addresses).
 void drop_graphs(SessionState& st) {
+    st.mtp_while.reset();
     for (cudaGraphExec_t& e : st.mtp_wg)
         if (e) {
             cudaGraphExecDestroy(e);
@@ -196,6 +197,10 @@ void drop_graphs(SessionState& st) {
 // What init_state made, on the current device (the arena frees itself).
 void free_state(SessionState& st) {
     drop_graphs(st);
+    if (st.mtp_while_params) {
+        cudaFree(st.mtp_while_params);
+        st.mtp_while_params = nullptr;
+    }
     if (st.stream) cudaStreamDestroy(st.stream);
     if (st.side) cudaStreamDestroy(st.side);
     if (st.fork) cudaEventDestroy(st.fork);
