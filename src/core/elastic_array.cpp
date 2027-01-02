@@ -436,7 +436,8 @@ uint64_t ElasticArray::share_prefix_from(ElasticArray& src, uint64_t prefix_byte
 }
 
 bool ElasticArray::privatize_from(uint64_t offset, uint64_t keep_free, std::string& err, void* stream,
-                                  KvReservoir* reservoir) {
+                                  KvReservoir* reservoir, uint64_t* allocated_bytes) {
+    if (allocated_bytes) *allocated_bytes = 0;
     out_of_memory_ = false;
     if (unusable_) {
         err = "the array's backing is uncertain";
@@ -444,9 +445,14 @@ bool ElasticArray::privatize_from(uint64_t offset, uint64_t keep_free, std::stri
     }
     if (plain_ || offset >= read_only_end_) return true;
     const OnDevice on_device(device_);
-    if (cudaDeviceSynchronize() != cudaSuccess) {
+    // Non-null stream: stream-scoped sync avoids stalling unrelated sessions (caller guarantees sole stream access to
+    // this VA range). Null stream: synchronize the whole device for safety with legacy callers.
+    const cudaError_t sync_err =
+        stream != nullptr ? cudaStreamSynchronize((cudaStream_t) stream) : cudaDeviceSynchronize();
+    if (sync_err != cudaSuccess) {
         unusable_ = true;
-        err = "cannot synchronize device before privatizing shared prefix pages";
+        err = stream != nullptr ? "cannot synchronize stream before privatizing shared prefix pages"
+                                : "cannot synchronize device before privatizing shared prefix pages";
         return false;
     }
     KvReservoir* res = reservoir_ ? reservoir_
@@ -544,6 +550,7 @@ bool ElasticArray::privatize_from(uint64_t offset, uint64_t keep_free, std::stri
             return false;
         }
         e.page = std::move(np);
+        if (allocated_bytes) *allocated_bytes += gran_;
         if (!vmm::set_access(base_ + e.off, gran_, false)) {
             unusable_ = true;
             release_mappings();
@@ -593,6 +600,13 @@ uint64_t ElasticArray::shared_prefix_with(const ElasticArray& other, uint64_t ma
         if (!a.page || a.page != b.page || a.off != (uint64_t) i * gran_ || b.off != a.off) break;
     }
     return (uint64_t) i * gran_;
+}
+
+ElasticArray::PageRef ElasticArray::page_ref(size_t idx) const {
+    if (plain_ || gran_ == 0 || idx >= extents_.size()) return {};
+    const Extent& e = extents_[idx];
+    if (!e.page || e.bytes != gran_ || e.off != (uint64_t) idx * gran_) return {};
+    return e.page;
 }
 
 }  // namespace basalt::core

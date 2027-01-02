@@ -336,7 +336,7 @@ bool Session::init(std::string& err) {
                 return false;
             }
         }
-        if (!ring.empty() && (ring_cs = pooled.add_cells(ring, ring_cap, ring_at, err, false)) == 0) return false;
+        if (!ring.empty() && (ring_cs = pooled.add_cells(ring, ring_cap, ring_at, err, /*host_vmm=*/false, /*shareable=*/false)) == 0) return false;
         size_t full_next = 0, ring_next = 0;
         for (int l = m_.cut().begin(card); l < m_.cut().end(card); ++l) {
             SegKv& c = caches_[(size_t) l];

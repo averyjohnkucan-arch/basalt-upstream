@@ -64,18 +64,26 @@ bool check_kv_floors(const std::vector<KvFloorCheck>& cards, std::string& err);
 /// lives at dev + c * cs (cs 0: end to end there too). Synchronous.
 bool cells_copy(uint8_t* host, uint8_t* dev, size_t at, size_t n, size_t row, int64_t cs, bool to_host);
 
+/// Outcome of `PooledKv::share_cells_prefix_from`.
+struct SharePrefixResult {
+    bool ok = false;
+    uint64_t shared_granules = 0;   // complete VMM granules aliased read-only (zero VRAM, zero copy)
+    uint64_t shared_bytes = 0;      // bytes covered by aliased granules
+    uint64_t copied_bytes = 0;      // partial tail bytes (< 1 granule per array) copied via cudaMemcpyAsync
+};
+
 class PooledKv {
 public:
     /// A cache of `per_cell` bytes a position over `cells` positions, reserved on the current device and backed on demand;
     /// its fixed address (null with `err` when the range cannot be reserved).
-    void* add(uint64_t per_cell, int64_t cells, std::string& err, bool host_vmm = false);
+    void* add(uint64_t per_cell, int64_t cells, std::string& err, bool host_vmm = false, bool shareable = false);
     /// Caches of `per_cell[i]` bytes a position over `cells` positions in one range, a position's cells side by side (each
     /// at a 16-byte offset): cache i's cell p at at[i] + p * stride. The range maps whole allocation granules as the
     /// conversation grows, so a sequence's cells cost one granule of every stride x granule positions, not a granule of
     /// every cache. A range of fewer cells than the context (a sliding window's ring, cell p % cells) maps at most its
     /// cells. Returns the stride, 0 with `err` when the range cannot be reserved.
     int64_t add_cells(const std::vector<uint64_t>& per_cell, int64_t cells, std::vector<void*>& at, std::string& err,
-                      bool host_vmm = false);
+                      bool host_vmm = false, bool shareable = true);
     /// The stride of the first add_cells range (0: none).
     int64_t stride() const { return stride_; }
     /// A region of `bytes` (a session's recurrent state and window buffers) backed whole while any position is: by the
@@ -86,6 +94,27 @@ public:
     bool back(int64_t positions, SharedKvPool& shared, void* stream, bool& refused, std::string& err, uint64_t keep_free = 0);
     /// Every cache past `positions` given back to `shared` (the device is synchronised first: ElasticArray::trim).
     void trim(int64_t positions, SharedKvPool& shared);
+    /// Shares all complete VMM granules of `src`'s per-position cell arrays strictly inside `[0, positions)` read-only
+    /// via `ElasticArray::share_prefix_from` (zero new physical VRAM and zero copy), backs only the partial tail
+    /// (`< 1 granule` per array) and fixed regions from `shared`, and copies only the partial tail asynchronously on
+    /// `stream`. Falls back to `cudaMemcpyAsync` for host-VMM or plain allocations.
+    SharePrefixResult share_cells_prefix_from(PooledKv& src, int64_t positions, SharedKvPool& shared, void* stream,
+                                              std::string& err, uint64_t keep_free = 0);
+    /// Ensures every cell array's backing overlapping `[positions, backed())` is privately writable (copy-on-write)
+    /// using stream-scoped synchronization on `stream`.
+    bool privatize_from(int64_t positions, SharedKvPool& shared, void* stream, std::string& err, uint64_t keep_free = 0);
+    /// Physical bytes `privatize_from(positions)` would allocate for still-shared read-only granules (`use_count > 1`).
+    uint64_t privatize_bytes(int64_t positions) const;
+    /// Bytes backed by physical pages currently shared with at least one other array or radix index.
+    uint64_t shared_bytes() const;
+    /// Whether any cell array currently holds read-only shared granules.
+    bool has_read_only() const;
+    /// VMM granule size of the first shareable cell array (0 if none or plain).
+    uint64_t granule() const;
+    /// Whether array `idx` was opened with per-granule shareable VMM handles.
+    bool array_shareable(size_t idx = 0) const;
+    /// Shared page references for all complete granules currently backed in cell array `idx` (for `RadixVmmIndex`).
+    std::vector<ElasticArray::PageRef> cell_page_refs(size_t idx = 0) const;
     bool empty() const { return arrays_.empty(); }
     int64_t backed() const { return backed_; }
     /// The device bytes the caches map now (host-VMM arrays included).
