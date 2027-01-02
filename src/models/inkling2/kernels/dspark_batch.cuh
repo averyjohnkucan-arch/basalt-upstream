@@ -180,7 +180,7 @@ __global__ void __launch_bounds__(256) pack_draft_rows_kernel(const float* h_chu
 // the eight code words in the order a B fragment's thread t takes them (words t and 4 + t), and for a column pair the scales
 // {d, d', 1.5 s, 1.5 s'} (s = d times the code sum, screen_x's terms). Columns past `cols` up to the next kMmaCols are zeros.
 template <int NB>
-__global__ void __launch_bounds__(256) screen_cols_kernel(const Q81* __restrict__ x, int cols, int cols_pad,
+__global__ void __launch_bounds__(256) screen_cols_kernel(const Q81* x, int cols, int cols_pad,
                                                           int* __restrict__ xq, float* __restrict__ xm) {
     pdl_wait();
     const int i = (int) blockIdx.x * 256 + threadIdx.x;
@@ -224,78 +224,74 @@ __device__ __forceinline__ void cp16(void* dst, const void* src) {
 // columns. A word's levels at shift 2 t are a B fragment thread t's codes (screen_acc pairs them so), so lane t's A
 // registers are the words shifted by 2 t. The float terms follow screen_acc's order: each quarter of the row (18 groups,
 // one reference warp's) is summed from zero in group order as fma(scale, fma(d, P, -1.5 s), acc), and the quarters are
-// added in warp order. A block takes four tiles (128 copy rows, a warp 16 of them) against every column, kMmaCols columns
-// at a time; a step is one word of the rows (two groups): the rows' words and scales and the columns' codes and scales
-// for it are copied into a ring of shared memory kMmaStages - 1 steps ahead.
-constexpr int kMmaTiles = 4;
-constexpr int kMmaThreads = 32 * 2 * kMmaTiles;
+// added in warp order. A block pins one 32-row tile (23 KB of words + scales) into shared memory once before pdl_wait()
+// and streams only the columns' codes and scales through a kMmaStages-deep ring, kMmaCols columns at a time across 8 warps
+// (2 row-halves of 16 rows x 4 column-groups of 8 columns).
+constexpr int kMmaThreads = 256;
 constexpr int kMmaCols = 32;
-constexpr int kMmaStages = 4;
-struct MmaStage {
-    uint4 w[kMmaTiles][32];             // the rows' word of the step
-    uint32_t s[kMmaTiles][32];          // their two groups' scales
+constexpr int kMmaStages = 3;
+constexpr int kMmaNw4 = kWidth / 64;
+struct MmaTilePin {
+    uint4 w[kMmaNw4][32];               // one 32-row tile's 2-bit words, pinned once per block
+    uint32_t s[kMmaNw4][32];            // its two groups' scales per word
+};
+struct MmaColStage {
     int q[2][kMmaCols * 8];             // the columns' codes (screen_cols_kernel's order), a group each
     float4 m[2][kMmaCols / 2];          // the columns' scales
 };
-constexpr int kMmaPieces = (int) sizeof(MmaStage) / 16;
-constexpr int kMmaCopies = (kMmaPieces + kMmaThreads - 1) / kMmaThreads;   // a thread's 16-byte copies of a stage
+constexpr int kMmaColPieces = (int) sizeof(MmaColStage) / 16;
+static_assert(kMmaColPieces <= kMmaThreads, "each thread copies at most one 16-byte column piece per stage");
 
 __global__ void __launch_bounds__(kMmaThreads, 2) head_base_mma_kernel(const uint4* __restrict__ wq,
                                                                        const uint32_t* __restrict__ sc,
-                                                                       const int* __restrict__ xq,
-                                                                       const float4* __restrict__ xm, int cols,
-                                                                       int cols_pad, int64_t n_tiles, int64_t n_pad,
+                                                                       const int* xq,
+                                                                       const float4* xm, int cols,
+                                                                       int cols_pad, int64_t n_pad,
                                                                        float* __restrict__ approx) {
-    constexpr int kNw4 = kWidth / 64, kQuarter = kNw4 / 4;
-    constexpr int kW = kMmaTiles * 32, kS = kMmaTiles * 8, kQ = 2 * kMmaCols * 2;   // pieces: words, scales, codes
-    __shared__ MmaStage ring[kMmaStages];
+    constexpr int kNw4 = kMmaNw4, kQuarter = kNw4 / 4;
+    constexpr int kQ = 2 * kMmaCols * 2;   // 16-byte pieces of codes per stage
+    __shared__ MmaTilePin pin;
+    __shared__ MmaColStage ring[kMmaStages];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, gid = lane >> 2, tig = lane & 3;
-    const int64_t tile0 = (int64_t) blockIdx.x * kMmaTiles;
-    const int n_here = (int) (n_tiles - tile0 < kMmaTiles ? n_tiles - tile0 : kMmaTiles);
+    const int64_t tile = (int64_t) blockIdx.x;
     const int steps = cols_pad / kMmaCols * kNw4;
-    // this thread's pieces of a stage (16-byte copies): its k-th piece of step s (word w4 of chunk c) is copied from
-    // src[k] + w4 * w_step[k] + c * c_step[k] (the rows' parts are constant data, the columns' are not)
-    const char* src[kMmaCopies];
-    int w_step[kMmaCopies], c_step[kMmaCopies];
+    // Pin the 32-row tile's constant weights and scales once via cp.async before pdl_wait().
+    const char* wq_tile = reinterpret_cast<const char*>(wq + (size_t) tile * kNw4 * 32);
+    const char* sc_tile = reinterpret_cast<const char*>(sc + (size_t) tile * kNw4 * 32);
+    char* dst_w = reinterpret_cast<char*>(pin.w);
+    char* dst_s = reinterpret_cast<char*>(pin.s);
 #pragma unroll
-    for (int k = 0; k < kMmaCopies; ++k) {
-        const int p = tid + k * kMmaThreads;
-        if (p < kW) {
-            const int t = min(p >> 5, n_here - 1);
-            src[k] = reinterpret_cast<const char*>(wq + (size_t) (tile0 + t) * kNw4 * 32 + (p & 31));
-            w_step[k] = 32 * 16, c_step[k] = 0;
-        } else if (p < kW + kS) {
-            const int i = p - kW, t = min(i >> 3, n_here - 1);
-            src[k] = reinterpret_cast<const char*>(sc + (size_t) (tile0 + t) * kNw4 * 32 + (i & 7) * 4);
-            w_step[k] = 32 * 4, c_step[k] = 0;
-        } else if (p < kW + kS + kQ) {
-            const int i = p - kW - kS, h = i / (kQ / 2), j = i - h * (kQ / 2);
-            src[k] = reinterpret_cast<const char*>(xq + (size_t) h * cols_pad * 8 + j * 4);
-            w_step[k] = 2 * cols_pad * 32, c_step[k] = kMmaCols * 32;
-        } else {
-            const int i = p - kW - kS - kQ, h = i / (kMmaCols / 2), j = i - h * (kMmaCols / 2);
-            src[k] = reinterpret_cast<const char*>(xm + (size_t) h * (cols_pad / 2) + (p < kMmaPieces ? j : 0));
-            w_step[k] = cols_pad * 16, c_step[k] = kMmaCols * 8;
-        }
+    for (int i = tid; i < kNw4 * 32; i += kMmaThreads) cp16(dst_w + i * 16, wq_tile + i * 16);
+#pragma unroll
+    for (int i = tid; i < kNw4 * 8; i += kMmaThreads) cp16(dst_s + i * 16, sc_tile + i * 16);
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+    const char* col_src = nullptr;
+    size_t w_step = 0, c_step = 0;
+    if (tid < kQ) {
+        const int h = tid / (kQ / 2), j = tid - h * (kQ / 2);
+        col_src = reinterpret_cast<const char*>(xq + (size_t) h * cols_pad * 8 + j * 4);
+        w_step = (size_t) cols_pad * 64;
+        c_step = (size_t) kMmaCols * 32;
+    } else if (tid < kMmaColPieces) {
+        const int i = tid - kQ, h = i / (kMmaCols / 2), j = i - h * (kMmaCols / 2);
+        col_src = reinterpret_cast<const char*>(xm + (size_t) h * (cols_pad / 2) + j);
+        w_step = (size_t) cols_pad * 16;
+        c_step = (size_t) kMmaCols * 8;
     }
     auto stage = [&](int s) {
-        if (s < steps) {
+        if (s < steps && tid < kMmaColPieces) {
             char* dst = reinterpret_cast<char*>(&ring[s % kMmaStages]);
             const int w4 = s % kNw4, c = s / kNw4;
-#pragma unroll
-            for (int k = 0; k < kMmaCopies; ++k)
-                if (tid + k * kMmaThreads < kMmaPieces)
-                    cp16(dst + (tid + k * kMmaThreads) * 16, src[k] + w4 * w_step[k] + c * c_step[k]);
+            cp16(dst + tid * 16, col_src + (size_t) w4 * w_step + (size_t) c * c_step);
         }
         asm volatile("cp.async.commit_group;\n" ::: "memory");
     };
     pdl_wait();
 #pragma unroll
     for (int s = 0; s < kMmaStages - 1; ++s) stage(s);
-    const int tl = warp >> 1, l0 = (warp & 1) * 16 + gid, sh = 2 * tig;
-    const int64_t row0 = (tile0 + tl) * 32 + l0;
-    const bool live = tl < n_here;
-    float acc[kMmaCols / 8][4], tot[kMmaCols / 8][4];
+    const int col_grp = warp >> 1, l0 = (warp & 1) * 16 + gid, sh = 2 * tig;
+    const int64_t row0 = tile * 32 + l0;
+    float acc[4], tot[4];
     for (int s = 0; s < steps; ++s) {
         const int w4 = s % kNw4;
         asm volatile("cp.async.wait_group %0;\n" ::"n"(kMmaStages - 2) : "memory");
@@ -303,54 +299,43 @@ __global__ void __launch_bounds__(kMmaThreads, 2) head_base_mma_kernel(const uin
         stage(s + kMmaStages - 1);
         if (w4 == 0) {
 #pragma unroll
-            for (int t = 0; t < kMmaCols / 8; ++t)
-#pragma unroll
-                for (int e = 0; e < 4; ++e) acc[t][e] = 0.f, tot[t][e] = 0.f;
+            for (int e = 0; e < 4; ++e) acc[e] = 0.f, tot[e] = 0.f;
         }
-        const MmaStage& st = ring[s % kMmaStages];
-        const uint4 wa = st.w[tl][l0], wb = st.w[tl][l0 + 8];
-        const uint32_t sa = st.s[tl][l0], sb = st.s[tl][l0 + 8];
+        const uint4 wa = pin.w[w4][l0], wb = pin.w[w4][l0 + 8];
+        const uint32_t sa = pin.s[w4][l0], sb = pin.s[w4][l0 + 8];
         const uint32_t va[4] = {wa.x, wa.y, wa.z, wa.w}, vb[4] = {wb.x, wb.y, wb.z, wb.w};
+        const MmaColStage& st = ring[s % kMmaStages];
 #pragma unroll
         for (int hh = 0; hh < 2; ++hh) {
             const uint32_t a[4] = {(va[2 * hh] >> sh) & 0x03030303u, (vb[2 * hh] >> sh) & 0x03030303u,
                                    (va[2 * hh + 1] >> sh) & 0x03030303u, (vb[2 * hh + 1] >> sh) & 0x03030303u};
             const float sga = __half2float(__ushort_as_half((unsigned short) (hh ? (sa >> 16) : (sa & 0xffff))));
             const float sgb = __half2float(__ushort_as_half((unsigned short) (hh ? (sb >> 16) : (sb & 0xffff))));
-#pragma unroll
-            for (int t = 0; t < kMmaCols / 8; ++t) {
-                const int2 bq = *reinterpret_cast<const int2*>(&st.q[hh][(t * 8 + gid) * 8 + 2 * tig]);
-                const float4 m = st.m[hh][t * 4 + tig];
-                int p[4];
-                screen_mma(p, a, (uint32_t) bq.x, (uint32_t) bq.y);
-                acc[t][0] = __fmaf_rn(sga, __fmaf_rn(m.x, (float) p[0], -m.z), acc[t][0]);
-                acc[t][1] = __fmaf_rn(sga, __fmaf_rn(m.y, (float) p[1], -m.w), acc[t][1]);
-                acc[t][2] = __fmaf_rn(sgb, __fmaf_rn(m.x, (float) p[2], -m.z), acc[t][2]);
-                acc[t][3] = __fmaf_rn(sgb, __fmaf_rn(m.y, (float) p[3], -m.w), acc[t][3]);
-            }
+            const int2 bq = *reinterpret_cast<const int2*>(&st.q[hh][(col_grp * 8 + gid) * 8 + 2 * tig]);
+            const float4 m = st.m[hh][col_grp * 4 + tig];
+            int p[4];
+            screen_mma(p, a, (uint32_t) bq.x, (uint32_t) bq.y);
+            acc[0] = __fmaf_rn(sga, __fmaf_rn(m.x, (float) p[0], -m.z), acc[0]);
+            acc[1] = __fmaf_rn(sga, __fmaf_rn(m.y, (float) p[1], -m.w), acc[1]);
+            acc[2] = __fmaf_rn(sgb, __fmaf_rn(m.x, (float) p[2], -m.z), acc[2]);
+            acc[3] = __fmaf_rn(sgb, __fmaf_rn(m.y, (float) p[3], -m.w), acc[3]);
         }
         if (w4 % kQuarter == kQuarter - 1) {
 #pragma unroll
-            for (int t = 0; t < kMmaCols / 8; ++t)
-#pragma unroll
-                for (int e = 0; e < 4; ++e) {
-                    tot[t][e] = w4 < kQuarter ? acc[t][e] : __fadd_rn(tot[t][e], acc[t][e]);
-                    acc[t][e] = 0.f;
-                }
+            for (int e = 0; e < 4; ++e) {
+                tot[e] = w4 < kQuarter ? acc[e] : __fadd_rn(tot[e], acc[e]);
+                acc[e] = 0.f;
+            }
         }
-        if (w4 == kNw4 - 1 && live) {
-            const int c0 = s / kNw4 * kMmaCols;
-#pragma unroll
-            for (int t = 0; t < kMmaCols / 8; ++t) {
-                const int c = c0 + t * 8 + 2 * tig;
-                if (c < cols) {
-                    approx[(size_t) c * n_pad + row0] = tot[t][0];
-                    approx[(size_t) c * n_pad + row0 + 8] = tot[t][2];
-                }
-                if (c + 1 < cols) {
-                    approx[(size_t) (c + 1) * n_pad + row0] = tot[t][1];
-                    approx[(size_t) (c + 1) * n_pad + row0 + 8] = tot[t][3];
-                }
+        if (w4 == kNw4 - 1) {
+            const int c = (s / kNw4) * kMmaCols + col_grp * 8 + 2 * tig;
+            if (c < cols) {
+                approx[(size_t) c * n_pad + row0] = tot[0];
+                approx[(size_t) c * n_pad + row0 + 8] = tot[2];
+            }
+            if (c + 1 < cols) {
+                approx[(size_t) (c + 1) * n_pad + row0] = tot[1];
+                approx[(size_t) (c + 1) * n_pad + row0 + 8] = tot[3];
             }
         }
     }
@@ -434,8 +419,8 @@ __global__ void __launch_bounds__(kStepThreads) head_step_mma_kernel(const uint4
                                        (va[2 * hh + 1] >> sh) & 0x03030303u, (vb[2 * hh + 1] >> sh) & 0x03030303u};
                 const float sga = __half2float(__ushort_as_half((unsigned short) (hh ? (sa[j] >> 16) : (sa[j] & 0xffff))));
                 const float sgb = __half2float(__ushort_as_half((unsigned short) (hh ? (sb[j] >> 16) : (sb[j] & 0xffff))));
-                const int2 bq = __ldg(reinterpret_cast<const int2*>(xq + ((size_t) g * cols8 + t * 8 + gid) * 8) + tig);
-                const float4 m = __ldg(xm + (size_t) g * (cols8 / 2) + t * 4 + tig);
+                const int2 bq = *(reinterpret_cast<const int2*>(xq + ((size_t) g * cols8 + t * 8 + gid) * 8) + tig);
+                const float4 m = xm[(size_t) g * (cols8 / 2) + t * 4 + tig];
                 int p[4];
                 screen_mma(p, a, (uint32_t) bq.x, (uint32_t) bq.y);
                 acc[0] = __fmaf_rn(sga, __fmaf_rn(m.x, (float) p[0], -m.z), acc[0]);
@@ -506,15 +491,15 @@ __global__ void __launch_bounds__(kStepThreads) head_step_mma_kernel(const uint4
     }
 }
 
-__global__ void __launch_bounds__(512) head_final_batch_kernel(DsHead h, const Q81* __restrict__ hq,
-                                                               const Q81* __restrict__ lat_step, int n_tiles, int step_i,
-                                                               int n_max, const uint8_t* __restrict__ scratch,
+__global__ void __launch_bounds__(512) head_final_batch_kernel(DsHead h, const Q81* hq,
+                                                               const Q81* lat_step, int n_tiles, int step_i,
+                                                               int n_max, const uint8_t* scratch,
                                                                size_t scratch_stride, int32_t* __restrict__ prev,
                                                                int32_t* __restrict__ ids, float* __restrict__ conf,
                                                                const uint16_t* __restrict__ w1,
                                                                uint16_t* __restrict__ w1_row,
-                                                               const Q81* __restrict__ h_eff_step,
-                                                               const DsDrawMeta* __restrict__ dm_all,
+                                                               const Q81* h_eff_step,
+                                                               const DsDrawMeta* dm_all,
                                                                int32_t* __restrict__ q_ids_all, float* __restrict__ q_p_all) {
     __shared__ Q81 xh[kHeadNb], xl[kFoldNb];
     __shared__ px::Final f;
@@ -627,9 +612,9 @@ void dspark_head_base_batch(const DsHead& h, const void* hq, int count, int n_ma
     launch_pdl(screen_cols_kernel<kHeadNb>, dim3((unsigned) ((kHeadNb * cols_pad + 255) / 256)), dim3(256), 0, s, (const Q81*) hq, cols,
                cols_pad, xq, xm);
     const int64_t n_tiles = px::tiles(h.n_vocab);
-    launch_pdl(head_base_mma_kernel, dim3((unsigned) ((n_tiles + kMmaTiles - 1) / kMmaTiles)), dim3(kMmaThreads), 0, s,
+    launch_pdl(head_base_mma_kernel, dim3((unsigned) n_tiles), dim3(kMmaThreads), 0, s,
                (const uint4*) h.head_sc, (const uint32_t*) px::scales(const_cast<void*>(h.head_sc), h.n_vocab, kWidth),
-               (const int*) xq, (const float4*) xm, cols, cols_pad, n_tiles, dspark_screen_rows(h.n_vocab), approx);
+               (const int*) xq, (const float4*) xm, cols, cols_pad, dspark_screen_rows(h.n_vocab), approx);
     check("head base batch");
 }
 

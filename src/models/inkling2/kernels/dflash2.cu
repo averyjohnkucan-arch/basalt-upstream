@@ -103,7 +103,7 @@ __device__ __forceinline__ bool strict_better(float a, int ia, int ja, float b, 
 // ---- context tap gathering & fc Q8_0 slice split ----------------------------------------------------------------------
 
 // Grid (rows, 36): 256 threads/CTA (36 * 256 == 9216 == 4 * kWidth; 9 CTAs per tap slot).
-__global__ void __launch_bounds__(256) pack_tap_bf16_kernel(const float* __restrict__ tap, int64_t tap_stride,
+__global__ void __launch_bounds__(256) pack_tap_bf16_kernel(const float* tap, int64_t tap_stride,
                                                             uint16_t* __restrict__ out) {
     pdl_launch_dependents();
     pdl_wait();
@@ -116,7 +116,7 @@ __global__ void __launch_bounds__(256) pack_tap_bf16_kernel(const float* __restr
 }
 
 // Grid (rows, 36): 256 threads = 8 warps, each warp quantizes one 32-float Q8_1 block of [rows][4 * kWidth = 9216].
-__global__ void __launch_bounds__(256) pack_tap_q8_1_kernel(const float* __restrict__ tap, int64_t tap_stride,
+__global__ void __launch_bounds__(256) pack_tap_q8_1_kernel(const float* tap, int64_t tap_stride,
                                                             Q81* __restrict__ out) {
     pdl_launch_dependents();
     pdl_wait();
@@ -175,7 +175,7 @@ __global__ void __launch_bounds__(kThreads) make_mask_kernel(const uint16_t* __r
 }
 
 __global__ void __launch_bounds__(kThreads) block_inputs_batch_kernel(const uint16_t* __restrict__ emb,
-                                                                      const int32_t* __restrict__ meta,
+                                                                      const int32_t* meta,
                                                                       const float* __restrict__ norm, float eps,
                                                                       const float* __restrict__ mask, int block,
                                                                       float* __restrict__ x) {
@@ -208,7 +208,7 @@ __global__ void __launch_bounds__(kThreads) block_inputs_batch_kernel(const uint
 
 // ---- dynamic 2-tap group-16 causal convolutions ----------------------------------------------------------------------
 
-__global__ void __launch_bounds__(kThreads) conv2_pack_kernel(const float* __restrict__ z, const float* __restrict__ dyn,
+__global__ void __launch_bounds__(kThreads) conv2_pack_kernel(const float* z, const float* dyn,
                                                               int64_t ld_dyn, const float* __restrict__ base, int block,
                                                               uint16_t* __restrict__ act_bf16, float* __restrict__ y_opt) {
     pdl_launch_dependents();
@@ -231,7 +231,7 @@ __global__ void __launch_bounds__(kThreads) conv2_pack_kernel(const float* __res
     }
 }
 
-__global__ void __launch_bounds__(kThreads) conv2_add_kernel(const float* __restrict__ z, const float* __restrict__ dyn,
+__global__ void __launch_bounds__(kThreads) conv2_add_kernel(const float* z, const float* dyn,
                                                              int64_t ld_dyn, const float* __restrict__ base, int block,
                                                              float* __restrict__ x) {
     pdl_launch_dependents();
@@ -254,8 +254,8 @@ __global__ void __launch_bounds__(kThreads) conv2_add_kernel(const float* __rest
 }
 
 // Fused post-conv residual add (x += conv_post(z)) + next sublayer's 16-warp RMSNorm + BF16 pack (z distinct from xn_out).
-__global__ void __launch_bounds__(512) conv2_add_norm_pack_kernel(const float* __restrict__ z,
-                                                                  const float* __restrict__ dyn, int64_t ld_dyn,
+__global__ void __launch_bounds__(512) conv2_add_norm_pack_kernel(const float* z,
+                                                                  const float* dyn, int64_t ld_dyn,
                                                                   const float* __restrict__ base, int block,
                                                                   float* __restrict__ x, const float* __restrict__ norm_w,
                                                                   float eps, uint16_t* __restrict__ act_bf16,
@@ -323,9 +323,9 @@ Df2RopeFreq make_df2_rope(float rope_base) {
 }
 
 __global__ void __launch_bounds__(kDf2HeadDim) block_qk_prep_batch_kernel(
-    const float* __restrict__ q, const float* __restrict__ kb, const float* __restrict__ vb,
+    const float* q, const float* kb, const float* vb,
     const float* __restrict__ q_norm, const float* __restrict__ k_norm, float eps,
-    const __grid_constant__ Df2RopeFreq rope, const int32_t* __restrict__ meta, int block, float* __restrict__ q_out,
+    const __grid_constant__ Df2RopeFreq rope, const int32_t* meta, int block, float* __restrict__ q_out,
     const __grid_constant__ DsBatchKv kv, int64_t cap) {
     pdl_launch_dependents();
     pdl_wait();
@@ -367,7 +367,7 @@ __global__ void __launch_bounds__(kDf2HeadDim) block_qk_prep_batch_kernel(
 
 // Grid (count * n_drafts), 512 threads = 16 warps: skips anchor row 0 of each block, norms row (1 + d) in the exact
 // 16-warp reduction order of wgemm::norm_pack, writes BF16 act_bf16 (and optional fp32 hd_opt), and quantizes Q8_1 hq.
-__global__ void __launch_bounds__(512) norm_draft_pack_kernel(const float* __restrict__ x, const float* __restrict__ w,
+__global__ void __launch_bounds__(512) norm_draft_pack_kernel(const float* x, const float* __restrict__ w,
                                                               float eps, int block, int n_drafts,
                                                               uint16_t* __restrict__ act_bf16, Q81* __restrict__ hq,
                                                               float* __restrict__ hd_opt) {

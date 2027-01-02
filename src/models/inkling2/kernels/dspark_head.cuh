@@ -182,7 +182,7 @@ __device__ __forceinline__ float screen_acc(const uint4 (&w)[NW], const uint32_t
 }
 
 // q8_1 blocks into the scoring layout: the codes as ints, each block's scale and scaled code sum.
-__device__ __forceinline__ void screen_x(const Q81* __restrict__ x, int nb, int* xi, float* xs, float* xdd, int tid, int nthreads) {
+__device__ __forceinline__ void screen_x(const Q81* x, int nb, int* xi, float* xs, float* xdd, int tid, int nthreads) {
     for (int i = tid; i < nb * 8; i += nthreads) xi[i] = reinterpret_cast<const int*>(x[i / 8].qs)[i % 8];
     for (int b = tid; b < nb; b += nthreads) {
         const int* q = reinterpret_cast<const int*>(x[b].qs);
@@ -198,7 +198,7 @@ __device__ __forceinline__ void screen_x(const Q81* __restrict__ x, int nb, int*
 // Tile `tile`: approx[r][row] = the head copy's score of q8_1 row r (r < rows) for its 32 copy rows. Four warps split the row
 // length, lane = row; the copy is read once for all the rows.
 __global__ void __launch_bounds__(128) head_base_kernel(const uint4* __restrict__ wq, const uint32_t* __restrict__ sc,
-                                                        const Q81* __restrict__ x, int rows, int64_t n_pad,
+                                                        const Q81* x, int rows, int64_t n_pad,
                                                         float* __restrict__ approx) {
     constexpr int kNw4 = kWidth / 64, NW = kNw4 / 4;
     __shared__ __align__(16) int xi[kDsDrafts][kWidth / 4];
@@ -230,7 +230,7 @@ __global__ void __launch_bounds__(128) head_base_kernel(const uint4* __restrict_
 // copy order), capped;
 // then the tile's softmax partial and its best kPer rows (head_proxy.cuh's score_tile tail).
 __global__ void __launch_bounds__(32 * kTilesPerBlock) head_step_kernel(const uint4* __restrict__ wq, const uint32_t* __restrict__ sc,
-                                                                        const Q81* __restrict__ lat, const float* __restrict__ approx,
+                                                                        const Q81* lat, const float* approx,
                                                                         const float* __restrict__ fold_bp, float cap, int64_t n_rows,
                                                                         int n_tiles, float2* __restrict__ cand, float2* __restrict__ part) {
     constexpr int kNw4 = kDsRank / 64;
@@ -279,7 +279,7 @@ __global__ void __launch_bounds__(32 * kTilesPerBlock) head_step_kernel(const ui
 }
 
 // The activations of draft i's exact logits into shared memory: block row i + 1's q8_1 row (or combined h_eff), and the latent's when needed.
-__device__ __forceinline__ void exact_x(const Q81* __restrict__ xh_g, const Q81* __restrict__ xl_g, Q81* xh, Q81* xl, int tid,
+__device__ __forceinline__ void exact_x(const Q81* xh_g, const Q81* xl_g, Q81* xh, Q81* xl, int tid,
                                         int nthreads) {
     const int n_blk = xl_g ? (kHeadNb + kFoldNb) : kHeadNb;
     for (int k = tid; k < n_blk * 9; k += nthreads) {   // nine words a block
@@ -292,8 +292,8 @@ __device__ __forceinline__ void exact_x(const Q81* __restrict__ xh_g, const Q81*
 
 // Radix select of the kMaxCand-th largest key among candidates within `delta` of m.
 // Uses part[t].x to skip tiles outside [m - delta, m] and exits after the 4 float bytes whenever the 64th score is unique.
-__device__ __forceinline__ unsigned long long kth_key_delta(px::Final& f, int n_tiles, const float2* __restrict__ cand,
-                                                            const float2* __restrict__ part, float m, float delta) {
+__device__ __forceinline__ unsigned long long kth_key_delta(px::Final& f, int n_tiles, const float2* cand,
+                                                            const float2* part, float m, float delta) {
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const float ninf = __int_as_float(0xff800000);
     __shared__ int done;
@@ -344,8 +344,8 @@ __device__ __forceinline__ unsigned long long kth_key_delta(px::Final& f, int n_
 // px::collect<false, true> from the tiles' maxima: a tile's softmax partial holds its best score (part[t].x, the score
 // of its first candidate), so the best is the tiles' best and only a tile whose best is within `delta` of it can hold a
 // listed candidate; the list is the same, read from a quarter of the scores. More than kMaxCand: radix select.
-__device__ __forceinline__ int collect_tiles(px::Final& f, int n_tiles, const float2* __restrict__ cand,
-                                             const float2* __restrict__ part, int* __restrict__ out_id,
+__device__ __forceinline__ int collect_tiles(px::Final& f, int n_tiles, const float2* cand,
+                                             const float2* part, int* __restrict__ out_id,
                                              float* __restrict__ out_prob, float delta = px::kDelta) {
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const float ninf = __int_as_float(0xff800000);
@@ -500,11 +500,11 @@ __device__ __forceinline__ void pick_or_draw_block(px::Final& f, int n, int n_ti
 // w1 (read once after the pick instead of over-reading all rescored rows from mapped host memory over PCIe).
 constexpr int kW1Words = kDsRank * 2 / 16;   // uint4 of a w1 row: a lane each
 static_assert(kW1Words == 32, "a w1 row is a warp's uint4");
-__global__ void __launch_bounds__(512) head_final_kernel(DsHead h, const Q81* __restrict__ xh_g, const Q81* __restrict__ xl_g,
-                                                         int n_tiles, const float2* __restrict__ cand, const float2* __restrict__ part,
+__global__ void __launch_bounds__(512) head_final_kernel(DsHead h, const Q81* xh_g, const Q81* xl_g,
+                                                         int n_tiles, const float2* cand, const float2* part,
                                                          int32_t* __restrict__ prev, int32_t* __restrict__ ids,
                                                          float* __restrict__ conf, int i, const uint16_t* __restrict__ w1,
-                                                         uint16_t* __restrict__ w1_row, const DsDrawMeta* __restrict__ dm,
+                                                         uint16_t* __restrict__ w1_row, const DsDrawMeta* dm,
                                                          int32_t* __restrict__ q_ids_row, float* __restrict__ q_p_row) {
     __shared__ Q81 xh[kHeadNb], xl[kFoldNb];
     __shared__ px::Final f;
