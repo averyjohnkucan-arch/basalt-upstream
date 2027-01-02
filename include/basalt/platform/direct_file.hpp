@@ -112,6 +112,16 @@ public:
     static void* alloc_aligned(size_t bytes);
     static void free_aligned(void* p);
 
+    /// Registers a contiguous aligned buffer `[base, base + bytes)` with the kernel for zero-pin fixed-buffer reads
+    /// (`IORING_REGISTER_BUFFERS` + `IORING_OP_READ_FIXED` on Linux io_uring). Must be called before the first read
+    /// (before shard rings start), including unregistering via `(nullptr, 0)`; otherwise `close()` releases the
+    /// registration. The buffer must remain valid until `close()` or an earlier unregister.
+    /// Returns false on non-Linux, older kernels, insufficient `RLIMIT_MEMLOCK`, or if io_uring is inactive (reads
+    /// fall back seamlessly to unregistered `IORING_OP_READ` / `pread`).
+    bool register_buffers(void* base, size_t bytes);
+    /// Whether fixed-buffer registration is currently active on this open file.
+    bool has_registered_buffers() const;
+
 private:
     bool finish_open(const std::string& path, std::string& err, int workers);
     bool create_rw_body(const std::string& path, std::string& err, int workers, bool exclusive);

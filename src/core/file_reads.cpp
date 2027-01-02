@@ -4,6 +4,7 @@
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
+#include "basalt/platform/nt_copy.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -41,11 +42,22 @@ bool FileReads::open(const std::string& path, int fd, std::string& err, platform
     std::string why;
     if (direct_.open(path, why, kReaders, cache, fd, scheduling)) {
         if (direct_.needs_alignment()) {   // otherwise every piece lands in its place
-            stage_ = (uint8_t*) platform::alloc_aligned(kStage * kDepth, kAlign);
+            constexpr size_t kHugePage = 2u << 20;
+            const size_t raw_bytes = kStage * kDepth;
+            const size_t huge_bytes = (raw_bytes + kHugePage - 1) & ~(kHugePage - 1);
+            stage_ = (uint8_t*) platform::alloc_aligned(huge_bytes, kHugePage);
+            if (stage_ != nullptr) {
+                stage_bytes_ = huge_bytes;
+                platform::advise_hugepages(stage_, stage_bytes_);
+            } else {
+                stage_ = (uint8_t*) platform::alloc_aligned(raw_bytes, kAlign);
+                stage_bytes_ = stage_ != nullptr ? raw_bytes : 0;
+            }
             if (stage_ == nullptr) {
                 err = "cannot allocate the file read buffers";
                 return false;
             }
+            (void) direct_.register_buffers(stage_, stage_bytes_);
         }
     } else {
         basalt::log::warn("basalt", "file experts read through the file cache: %s", why.c_str());
@@ -242,7 +254,7 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
             --in_flight;
             if (done[c].ok && p.direct && done[c].bytes == p.length) landed(p, true);
             else if (done[c].ok && !p.direct && done[c].bytes >= p.skip + p.copy) {
-                std::memcpy(p.dst, stage_ + (size_t) buf * kStage + p.skip, p.copy);
+                platform::nt_memcpy(p.dst, stage_ + (size_t) buf * kStage + p.skip, p.copy);
                 landed(p, true);
             }
             else by_cache(p);

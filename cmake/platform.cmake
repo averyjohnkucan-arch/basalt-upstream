@@ -66,8 +66,29 @@ add_library(platform STATIC
   ${BASALT_CMAKE_ROOT}/src/platform/direct_file.cpp ${BASALT_CMAKE_ROOT}/src/platform/direct_file_posix.cpp
   ${BASALT_CMAKE_ROOT}/src/platform/process.cpp
   ${BASALT_CMAKE_ROOT}/src/platform/mapped_file.cpp ${BASALT_CMAKE_ROOT}/src/platform/cpu.cpp
+  ${BASALT_CMAKE_ROOT}/src/platform/nt_copy.cpp
   ${BASALT_CMAKE_ROOT}/src/platform/system.cpp ${BASALT_CMAKE_ROOT}/src/platform/dynlib.cpp
   ${BASALT_CMAKE_ROOT}/src/platform/shared_memory.cpp ${BASALT_CMAKE_ROOT}/src/platform/log.cpp ${BASALT_CMAKE_ROOT}/src/platform/throw.cpp)
+set(_platform_is_arm64 OFF)
+if(DEFINED BASALT_ARM64)
+  set(_platform_is_arm64 ${BASALT_ARM64})
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$" OR "${CMAKE_CXX_COMPILER_ARCHITECTURE_ID}" MATCHES "^ARM64")
+  set(_platform_is_arm64 ON)
+endif()
+if(NOT _platform_is_arm64)
+  target_sources(platform PRIVATE
+    ${BASALT_CMAKE_ROOT}/src/platform/nt_copy_avx2.cpp
+    ${BASALT_CMAKE_ROOT}/src/platform/nt_copy_avx512.cpp)
+  set_property(SOURCE ${BASALT_CMAKE_ROOT}/src/platform/nt_copy.cpp
+    APPEND PROPERTY COMPILE_DEFINITIONS BASALT_HAVE_NT_COPY_X86=1)
+  if(MSVC)
+    set_source_files_properties(${BASALT_CMAKE_ROOT}/src/platform/nt_copy_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+    set_source_files_properties(${BASALT_CMAKE_ROOT}/src/platform/nt_copy_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
+  else()
+    set_source_files_properties(${BASALT_CMAKE_ROOT}/src/platform/nt_copy_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mno-avx512f")
+    set_source_files_properties(${BASALT_CMAKE_ROOT}/src/platform/nt_copy_avx512.cpp PROPERTIES COMPILE_OPTIONS "-mavx512f")
+  endif()
+endif()
 target_include_directories(platform PUBLIC ${BASALT_CMAKE_ROOT}/include)
 # dlopen (DynLib) lives in libdl before glibc 2.34
 target_link_libraries(platform PUBLIC warnings ${CMAKE_DL_LIBS})

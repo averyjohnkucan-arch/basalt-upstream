@@ -31,6 +31,7 @@
 #include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #if defined(__NR_io_uring_setup) && defined(__NR_io_uring_enter) && defined(__NR_io_uring_register) && \
     defined(IO_URING_OP_SUPPORTED)
 #define BASALT_HAS_IO_URING 1
@@ -93,8 +94,13 @@ struct DirectFile::Impl {
 
         bool active = false;
         bool fixed_file = false;
+        bool read_fixed_ok = false;
+        bool fixed_buf = false;
         bool poll_add_ok = false;
         bool evfd_poll_armed = false;
+        uintptr_t reg_base = 0;
+        size_t reg_len = 0;
+        size_t reg_chunk = 0;
         int ring_fd = -1;
         int evfd = -1;
         void* sq_ptr = MAP_FAILED;
@@ -121,12 +127,23 @@ struct DirectFile::Impl {
         std::deque<Completion> ready;
         std::mutex wake_mu;
 
-        bool init(uint32_t entries, int target_fd) {
+        bool init(uint32_t entries, int target_fd, bool single_issuer = false) {
             cleanup_resources();
             evfd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
             if (evfd < 0) return false;
             struct io_uring_params p{};
-            ring_fd = (int) ::syscall(__NR_io_uring_setup, entries, &p);
+#if defined(IORING_SETUP_SINGLE_ISSUER) && defined(IORING_SETUP_DEFER_TASKRUN)
+            if (single_issuer) {
+                p.flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN;
+                ring_fd = (int) ::syscall(__NR_io_uring_setup, entries, &p);
+            }
+#else
+            (void) single_issuer;
+#endif
+            if (ring_fd < 0) {
+                std::memset(&p, 0, sizeof p);
+                ring_fd = (int) ::syscall(__NR_io_uring_setup, entries, &p);
+            }
             if (ring_fd < 0 || p.sq_entries < 4 || p.cq_entries < p.sq_entries) {
                 cleanup_resources();
                 return false;
@@ -144,6 +161,8 @@ struct DirectFile::Impl {
             }
             poll_add_ok = probe->ops_len > IORING_OP_POLL_ADD &&
                           (probe->ops[IORING_OP_POLL_ADD].flags & IO_URING_OP_SUPPORTED) != 0;
+            read_fixed_ok = probe->ops_len > IORING_OP_READ_FIXED &&
+                            (probe->ops[IORING_OP_READ_FIXED].flags & IO_URING_OP_SUPPORTED) != 0;
             if (target_fd >= 0 &&
                 ::syscall(__NR_io_uring_register, ring_fd, IORING_REGISTER_FILES, &target_fd, 1) == 0) {
                 fixed_file = true;
@@ -214,12 +233,40 @@ struct DirectFile::Impl {
             return true;
         }
 
+        bool register_buffer(void* base, size_t bytes) {
+            if (!active || !read_fixed_ok) return false;
+            if (fixed_buf) {
+                (void) ::syscall(__NR_io_uring_register, ring_fd, IORING_UNREGISTER_BUFFERS, nullptr, 0);
+                fixed_buf = false; reg_base = 0; reg_len = 0; reg_chunk = 0;
+            }
+            if (base == nullptr || bytes == 0) return true;
+            constexpr size_t kMaxIov = 1u << 30;
+            std::vector<struct iovec> iovs;
+            for (size_t off = 0; off < bytes; off += kMaxIov)
+                iovs.push_back(iovec{static_cast<uint8_t*>(base) + off, std::min(kMaxIov, bytes - off)});
+            if (::syscall(__NR_io_uring_register, ring_fd, IORING_REGISTER_BUFFERS, iovs.data(),
+                          (unsigned) iovs.size()) != 0)
+                return false;
+            fixed_buf = true; reg_base = reinterpret_cast<uintptr_t>(base); reg_len = bytes; reg_chunk = kMaxIov;
+            return true;
+        }
+
         void push_read_sqe(int fd, uint32_t id) {
             const uint32_t idx = sq_tail_local & *sq_mask;
             struct io_uring_sqe& sqe = sqes[idx];
             std::memset(&sqe, 0, sizeof sqe);
             const Req& r = reqs[id];
+            const uintptr_t addr = reinterpret_cast<uintptr_t>(static_cast<uint8_t*>(r.buffer) + r.done);
+            const uint32_t len = r.length - r.done;
             sqe.opcode = IORING_OP_READ;
+            if (fixed_buf && len > 0 && addr >= reg_base && len <= reg_len && (addr - reg_base) <= reg_len - len) {
+                const size_t rel = (size_t) (addr - reg_base);
+                const size_t i0 = rel / reg_chunk, i1 = (rel + len - 1) / reg_chunk;
+                if (i0 == i1 && i0 <= UINT16_MAX) {
+                    sqe.opcode = IORING_OP_READ_FIXED;
+                    sqe.buf_index = (uint16_t) i0;
+                }
+            }
             if (fixed_file) {
                 sqe.flags = IOSQE_FIXED_FILE;
                 sqe.fd = 0;
@@ -227,8 +274,8 @@ struct DirectFile::Impl {
                 sqe.fd = fd;
             }
             sqe.off = r.offset + r.done;
-            sqe.addr = (uint64_t) reinterpret_cast<uintptr_t>(static_cast<uint8_t*>(r.buffer) + r.done);
-            sqe.len = r.length - r.done;
+            sqe.addr = (uint64_t) addr;
+            sqe.len = len;
             sqe.user_data = (uint64_t) id;
             sq_array[idx] = idx;
             ++sq_tail_local;
@@ -411,7 +458,8 @@ struct DirectFile::Impl {
             sq_cap = sq_tail_local = sq_pending = 0;
             inflight_io = 0;
             submit_error = 0;
-            fixed_file = false;
+            fixed_file = false; read_fixed_ok = false; fixed_buf = false;
+            reg_base = 0; reg_len = 0; reg_chunk = 0;
             poll_add_ok = false;
             evfd_poll_armed = false;
             reqs.clear();
@@ -427,11 +475,16 @@ struct DirectFile::Impl {
     struct Shard {
         Uring ring;
         std::mutex mu;
+        std::condition_variable cv_init;
         std::vector<Pending> in;
+        bool init_done = false;
+        bool init_ok = false;
         bool stop = false;
         std::atomic<bool> failed{false};   // its ring no longer takes reads
         std::thread thread;
     };
+    void* reg_base = nullptr;
+    size_t reg_bytes = 0;
     static constexpr unsigned kShards = 8;
     static constexpr uint32_t kShardDepth = 64;
     static constexpr size_t kOwnDepth = 16;              // shard gate on dm-crypt/virtual/unknown mounts
@@ -448,11 +501,20 @@ struct DirectFile::Impl {
 
     void shard_loop(Shard& s) {
         Uring& u = s.ring;
+        const bool ok = u.init(kShardDepth, fd, /*single_issuer=*/true);
+        if (ok && reg_base != nullptr && reg_bytes > 0) (void) u.register_buffer(reg_base, reg_bytes);
+        {
+            std::lock_guard<std::mutex> lk(s.mu);
+            s.init_ok = ok;
+            s.init_done = true;
+        }
+        s.cv_init.notify_one();
+        if (!ok) return;
         std::vector<Pending> take;
         for (;;) {
             {
                 std::lock_guard<std::mutex> lk(s.mu);
-                if (s.stop) return;   // close_ring drains what the kernel still holds
+                if (s.stop) break;   // close_ring below drains what the kernel still holds on this issuer thread
                 take.swap(s.in);
             }
             for (const Pending& p : take) u.queue_read(p);
@@ -497,6 +559,7 @@ struct DirectFile::Impl {
                 u.clear_nudge();
             }
         }
+        u.close_ring(no_buffering);
     }
 
     /// Starts as many shards as descriptors and threads allow. With none, the caller's ring takes every read.
@@ -507,23 +570,28 @@ struct DirectFile::Impl {
             shards.reserve(kShards);
             while (shards.size() < kShards) {
                 auto s = std::make_unique<Shard>();
-                if (!s->ring.init(kShardDepth, fd)) return;
                 shards.push_back(std::move(s));
                 Shard* p = shards.back().get();
                 p->thread = std::thread([this, p] { shard_loop(*p); });
+                std::unique_lock<std::mutex> lk(p->mu);
+                p->cv_init.wait(lk, [&] { return p->init_done; });
+                if (!p->init_ok) {
+                    lk.unlock();
+                    p->thread.join();
+                    shards.pop_back();
+                    return;
+                }
             }
         } catch (const std::exception&) {
-            if (!shards.empty() && !shards.back()->thread.joinable()) {
-                shards.back()->ring.close_ring(no_buffering);
-                shards.pop_back();
-            }
+            if (!shards.empty() && !shards.back()->thread.joinable()) shards.pop_back();
         }
     }
 
     void stop_rings() {
         for (auto& s : shards) {
             { std::lock_guard<std::mutex> lk(s->mu); s->stop = true; }
-            s->ring.nudge();
+            std::lock_guard<std::mutex> wlk(s->ring.wake_mu);
+            if (s->ring.evfd >= 0) s->ring.nudge();
         }
         for (auto& s : shards) {
             s->thread.join();
@@ -536,6 +604,8 @@ struct DirectFile::Impl {
         burst_reads = 0;
         physical_block = false;
         inline_on_physical = false;
+        reg_base = nullptr;
+        reg_bytes = 0;
         uring.close_ring(no_buffering);
     }
 
@@ -729,6 +799,27 @@ bool DirectFile::is_open() const { return impl_->fd >= 0; }
 bool DirectFile::bypasses_cache() const { return is_open() && impl_->no_buffering; }
 bool DirectFile::needs_alignment() const { return true; }   // the buffered fallback keeps the contract of O_DIRECT
 uint64_t DirectFile::size() const { return impl_->size.load(std::memory_order_acquire); }
+
+bool DirectFile::register_buffers(void* base, size_t bytes) {
+#if defined(BASALT_HAS_IO_URING)
+    if (!is_open() || !impl_->uring.active || impl_->outstanding > 0 || !impl_->shards.empty()) return false;
+    if (!impl_->uring.register_buffer(base, bytes)) { impl_->reg_base = nullptr; impl_->reg_bytes = 0; return false; }
+    impl_->reg_base = (base && bytes) ? base : nullptr;
+    impl_->reg_bytes = (base && bytes) ? bytes : 0;
+    return true;
+#else
+    (void) base; (void) bytes;
+    return false;
+#endif
+}
+
+bool DirectFile::has_registered_buffers() const {
+#if defined(BASALT_HAS_IO_URING)
+    return impl_->uring.active && impl_->uring.fixed_buf;
+#else
+    return false;
+#endif
+}
 
 bool DirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err) {
     const ReadRequest req{offset, buffer, length, tag};

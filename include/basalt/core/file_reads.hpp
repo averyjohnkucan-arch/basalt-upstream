@@ -46,6 +46,8 @@ public:
     /// Whether the reads go around the file cache: as `open` asked (the reads are asynchronous either way);
     /// a file that refused the direct open reads through `fd`.
     bool unbuffered() const { return direct_.bypasses_cache(); }
+    /// Whether the staging slab is registered for zero-pin fixed-buffer reads (`IORING_OP_READ_FIXED`).
+    bool fixed_buffers_active() const { return direct_.has_registered_buffers(); }
 
     /// Starts reading `blobs` (the previous batch was waited for). The destinations and states stay alive until `wait`.
     /// A caller may consume a destination earlier once its state is Ready (acquire).
@@ -79,6 +81,7 @@ private:
     platform::DirectFile direct_;
     int fd_ = -1;
     uint8_t* stage_ = nullptr;    ///< kDepth aligned buffers of one piece each; null if the file needs no alignment
+    size_t stage_bytes_ = 0;      ///< allocated size of `stage_` (rounded to 2 MiB for huge pages when possible)
     std::vector<Piece> pieces_;
     std::thread thread_;
     std::mutex mu_;
