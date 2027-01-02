@@ -128,141 +128,15 @@ __global__ void __launch_bounds__(256) head_topk_quant_bf16_kernel(const __nv_bf
     if (q4 == 0) dst->ds = __halves2half2(__float2half(d), __float2half(d * (float) sum));
 }
 
-// Persistent 2-bit multi-column scoring on int8 tensor cores (m16n8k32.u8.s8): reads the 2-bit copy once for up to
-// 8 * kGroups columns and keeps each 32-row tile's best kTopPer candidates per column.
+// Persistent 2-bit multi-column scoring on int8 tensor cores (head_proxy.cuh's score_cols): reads the 2-bit copy once
+// for up to 8 * kGroups columns and keeps each 32-row tile's best kTopPer candidates per column.
 template <int kGroups>
 __global__ void __launch_bounds__(128) head_topk_screen_score_kernel(const uint4* __restrict__ wq,
                                                                      const uint32_t* __restrict__ sc, const px::X81* x,
                                                                      const int32_t* row_ids, int nc, int n_rows,
                                                                      int n_tiles, float2* __restrict__ cand) {
-    constexpr int kCols = 8 * kGroups, kNw4 = px::nw4(kHidden), NW = kNw4 / 4;
-    static_assert(kHidden % 256 == 0 && kBpr <= 128);
-    __shared__ __align__(16) float xs[kBpr][kCols], xdd[kBpr][kCols];
-    __shared__ float red[4][kCols][32];
-    const int tid = (int) threadIdx.x, warp = tid >> 5, lane = tid & 31;
-    int tile = (int) blockIdx.x;
-    uint4 w[NW];
-    uint32_t s[NW];
-    if (tile < n_tiles) {
-        const size_t base = ((size_t) tile * kNw4 + warp * NW) * 32 + lane;
-#pragma unroll
-        for (int j = 0; j < NW; ++j) {
-            w[j] = __ldcs(wq + base + (size_t) j * 32);
-            s[j] = __ldcs(sc + base + (size_t) j * 32);
-        }
-    }
-    pdl_wait();
-    for (int i = tid; i < nc * kBpr; i += 128) {
-        const int c = i / kBpr, b = i % kBpr;
-        const int* q = reinterpret_cast<const int*>(x[c * kBpr + b].qs);
-        int sum = 0;
-#pragma unroll
-        for (int k = 0; k < 8; ++k) sum = DP4A(0x01010101, q[k], sum);
-        const float d8 = __low2float(x[c * kBpr + b].ds);
-        xdd[b][c] = d8;
-        xs[b][c] = d8 * (float) sum;
-    }
-    for (int i = tid + nc * kBpr; i < kCols * kBpr; i += 128) {
-        const int c = i / kBpr, b = i % kBpr;
-        xdd[b][c] = 0.0f;
-        xs[b][c] = 0.0f;
-    }
-    __syncthreads();
-    const int r = lane >> 2, t = lane & 3;
-    for (; tile < n_tiles; tile += (int) gridDim.x) {
-        uint4 wn[NW];
-        uint32_t sn[NW];
-        const bool more = tile + (int) gridDim.x < n_tiles;
-        if (more) {
-            const size_t base = ((size_t) (tile + (int) gridDim.x) * kNw4 + warp * NW) * 32 + lane;
-#pragma unroll
-            for (int j = 0; j < NW; ++j) {
-                wn[j] = __ldcs(wq + base + (size_t) j * 32);
-                sn[j] = __ldcs(sc + base + (size_t) j * 32);
-            }
-        }
-        float acc[kGroups][2][2][2];
-#pragma unroll
-        for (int cg = 0; cg < kGroups; ++cg)
-#pragma unroll
-            for (int mi = 0; mi < 2; ++mi)
-#pragma unroll
-                for (int i = 0; i < 2; ++i) acc[cg][mi][i][0] = acc[cg][mi][i][1] = 0.0f;
-#pragma unroll
-        for (int j = 0; j < NW; ++j) {
-            const int w4 = warp * NW + j;
-#pragma unroll
-            for (int h = 0; h < 2; ++h) {
-                const int g = 2 * w4 + h;
-                const uint32_t wa = h ? w[j].z : w[j].x, wb = h ? w[j].w : w[j].y;
-                uint32_t a[2][4];
-                float sg[2][2];
-#pragma unroll
-                for (int mi = 0; mi < 2; ++mi)
-#pragma unroll
-                    for (int i = 0; i < 2; ++i) {
-                        const int src = 16 * mi + 8 * i + r;
-                        const uint32_t v0 = __shfl_sync(0xffffffffu, wa, src), v1 = __shfl_sync(0xffffffffu, wb, src);
-                        a[mi][i] = (v0 >> (2 * t)) & 0x03030303u;
-                        a[mi][2 + i] = (v1 >> (2 * t)) & 0x03030303u;
-                        const uint32_t sw = __shfl_sync(0xffffffffu, s[j], src);
-                        sg[mi][i] = __half2float(__ushort_as_half((unsigned short) (h ? (sw >> 16) : (sw & 0xffff))));
-                    }
-#pragma unroll
-                for (int cg = 0; cg < kGroups; ++cg) {
-                    const int col = cg * 8 + r;
-                    int bw0 = 0, bw1 = 0;
-                    if (col < nc) {
-                        const int* q = reinterpret_cast<const int*>(x[col * kBpr + g].qs);
-                        bw0 = q[t];
-                        bw1 = q[4 + t];
-                    }
-                    const float2 dd = *reinterpret_cast<const float2*>(&xdd[g][cg * 8 + 2 * t]);
-                    const float2 xx = *reinterpret_cast<const float2*>(&xs[g][cg * 8 + 2 * t]);
-#pragma unroll
-                    for (int mi = 0; mi < 2; ++mi) {
-                        int d0 = 0, d1 = 0, d2 = 0, d3 = 0;
-                        asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-                                     : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
-                                     : "r"(a[mi][0]), "r"(a[mi][1]), "r"(a[mi][2]), "r"(a[mi][3]), "r"(bw0), "r"(bw1));
-                        acc[cg][mi][0][0] += sg[mi][0] * (dd.x * (float) d0 - 1.5f * xx.x);
-                        acc[cg][mi][0][1] += sg[mi][0] * (dd.y * (float) d1 - 1.5f * xx.y);
-                        acc[cg][mi][1][0] += sg[mi][1] * (dd.x * (float) d2 - 1.5f * xx.x);
-                        acc[cg][mi][1][1] += sg[mi][1] * (dd.y * (float) d3 - 1.5f * xx.y);
-                    }
-                }
-            }
-        }
-#pragma unroll
-        for (int mi = 0; mi < 2; ++mi)
-#pragma unroll
-            for (int i = 0; i < 2; ++i)
-#pragma unroll
-                for (int cc = 0; cc < 2; ++cc)
-#pragma unroll
-                    for (int cg = 0; cg < kGroups; ++cg)
-                        red[warp][cg * 8 + 2 * t + cc][16 * mi + 8 * i + r] = acc[cg][mi][i][cc];
-        __syncthreads();
-        const int row = tile * 32 + lane;
-        const int32_t id = (row_ids != nullptr && row < n_rows) ? row_ids[row] : row;
-        const float ninf = __int_as_float(0xff800000);
-        for (int c = warp; c < nc; c += 4) {
-            float v = (row < n_rows && id >= 0) ? (red[0][c][lane] + red[1][c][lane] + red[2][c][lane] + red[3][c][lane]) : ninf;
-            float2* out = cand + ((size_t) c * n_tiles + tile) * kTopPer;
-            int rank = 0;
-#pragma unroll
-            for (int j = 0; j < 32; ++j) {
-                const float vj = __shfl_sync(0xffffffffu, v, j);
-                rank += (vj > v) || (vj == v && j < lane);
-            }
-            const int nf = __popc(__ballot_sync(0xffffffffu, v > ninf));
-            if (v > ninf && rank < kTopPer) out[rank] = make_float2(v, __int_as_float(row));
-            if (lane < kTopPer && lane >= nf) out[lane] = make_float2(ninf, __int_as_float(tile * 32));
-        }
-        __syncthreads();
-#pragma unroll
-        for (int j = 0; j < NW; ++j) { w[j] = more ? wn[j] : w[j]; s[j] = more ? sn[j] : s[j]; }
-    }
+    __shared__ px::ScoreColsShared<kHidden, kGroups> sh;
+    px::score_cols<kHidden, kGroups, true, kTopPer>(sh, wq, sc, x, row_ids, nc, n_rows, n_tiles, cand);
 }
 
 struct ExactShared {

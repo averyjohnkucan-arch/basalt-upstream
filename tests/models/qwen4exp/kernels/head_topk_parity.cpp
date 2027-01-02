@@ -161,24 +161,25 @@ int main(int argc, char** argv) {
         const bool pack_eq = std::memcmp(ha.data(), hb.data(), sb) == 0;
         if (!pack_eq) ++fails;
 
-        // Batch invariance across kGroups=1 (7 cols), kGroups=2 (14 cols), kGroups=4 (28 cols) and chunking (35 cols).
-        std::vector<float> o7((size_t) 7 * stride);
+        // Batch invariance across T=1..8 (kGroups=1), kGroups=2 (14 cols), kGroups=4 (28 cols) and chunking (35 cols).
+        std::vector<float> o8((size_t) 8 * stride);
         CK(cudaMemset(out, 0xff, (size_t) CMAX * stride * 4));
-        ht::run_screened(reinterpret_cast<const uint16_t*>(dx), 7, 7, 7, sc_a, plane, dscales, dids, nlist, out, stride,
+        ht::run_screened(reinterpret_cast<const uint16_t*>(dx), 8, 8, 8, sc_a, plane, dscales, dids, nlist, out, stride,
                          scratch, s);
         CK(cudaStreamSynchronize(s));
-        CK(cudaMemcpy(o7.data(), out, o7.size() * 4, cudaMemcpyDeviceToHost));
-        record.insert(record.end(), o7.begin(), o7.end());
+        CK(cudaMemcpy(o8.data(), out, o8.size() * 4, cudaMemcpyDeviceToHost));
+        record.insert(record.end(), o8.begin(), o8.end());
         int batch_diff = 0;
-        for (int cols : {14, 28, 35}) {
+        for (int cols : {1, 2, 3, 4, 5, 6, 7, 14, 28, 35}) {
             CK(cudaMemset(out, 0xff, (size_t) CMAX * stride * 4));
             ht::run_screened(reinterpret_cast<const uint16_t*>(dx), cols, cols, cols, sc_a, plane, dscales, dids, nlist,
                              out, stride, scratch, s);
             CK(cudaStreamSynchronize(s));
-            std::vector<float> oc((size_t) 7 * stride);
+            const int check_cols = std::min(cols, 8);
+            std::vector<float> oc((size_t) check_cols * stride);
             CK(cudaMemcpy(oc.data(), out, oc.size() * 4, cudaMemcpyDeviceToHost));
             record.insert(record.end(), oc.begin(), oc.end());
-            for (size_t i = 0; i < o7.size(); ++i) batch_diff += std::memcmp(&o7[i], &oc[i], 4) != 0;
+            for (size_t i = 0; i < oc.size(); ++i) batch_diff += std::memcmp(&o8[i], &oc[i], 4) != 0;
         }
         if (batch_diff != 0) ++fails;
 
