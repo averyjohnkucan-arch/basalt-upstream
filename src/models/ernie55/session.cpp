@@ -173,7 +173,7 @@ bool ErnieSession::init_card(int card, std::string& err) {
         !dalloc(d_bf16_x_, (size_t) maxT * H, "d_bf16_x", err))
         return false;
 
-    if (!ck(cudaMemset(d_mhc_cnt_, 0, kMaxDecodeWindow * sizeof(unsigned)), "d_mhc_cnt", err)) return false;
+    if (!ck(cudaMemsetAsync(d_mhc_cnt_, 0, kMaxDecodeWindow * sizeof(unsigned), stream_), "d_mhc_cnt", err)) return false;
 
     // Quantized activation scratch for both MMVQ (up to 8 cols) and MMQ (up to kAttRows cols)
     const size_t q8_bytes = std::max(kernels::native_q8_1_bytes(q8_cols_max, kMaxDecodeWindow),
@@ -209,7 +209,7 @@ bool ErnieSession::init_card(int card, std::string& err) {
     // between the two graphs of a layer, and the word the read ahead stops at.
     constexpr unsigned kMapped = cudaHostAllocPortable | cudaHostAllocMapped;
     if (!ck(cudaMalloc(&ra_mark_, 2 * sizeof(uint32_t)), "ra_mark", err) ||
-        !ck(cudaMemset(ra_mark_, 0, 2 * sizeof(uint32_t)), "ra_mark", err) ||
+        !ck(cudaMemsetAsync(ra_mark_, 0, 2 * sizeof(uint32_t), stream_), "ra_mark", err) ||
         !ck(cudaHostAlloc((void**) &h_words_, 64, kMapped), "the doorbell's words", err) ||
         !ck(cudaHostAlloc((void**) &h_ids_dec_, (size_t) kLookupK * sizeof(int32_t), kMapped),
             "the doorbell's ids", err) ||

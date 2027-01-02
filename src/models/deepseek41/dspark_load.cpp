@@ -611,6 +611,10 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, std::string& err)
         err = "dspark: cannot create a stream";
         return false;
     }
+    if (cudaStreamSynchronize(nullptr) != cudaSuccess) {
+        err = "dspark: init zero sync failed";
+        return false;
+    }
     return true;
 }
 

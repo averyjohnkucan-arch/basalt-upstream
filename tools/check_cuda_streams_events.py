@@ -84,10 +84,9 @@ def main() -> int:
         has_elapsed = "cudaEventElapsedTime(" in text
         parent = str(Path(rel).parent)
         elapsed_idents = dir_elapsed_idents.get(parent, set())
+        stripped_lines = [strip_line_comment(raw) for raw in text.splitlines()]
 
-        for lineno, raw in enumerate(text.splitlines(), 1):
-            code = strip_line_comment(raw)
-
+        for lineno, code in enumerate(stripped_lines, 1):
             if "cudaStreamCreate(" in code:
                 print(
                     f"{rel}:{lineno}: bare cudaStreamCreate(...): use cudaStreamCreateWithFlags(..., cudaStreamNonBlocking)",
@@ -103,15 +102,17 @@ def main() -> int:
                 )
                 bad += 1
 
-            for m in DISABLE_TIMING_RE.finditer(code):
-                ident = base_ident(m.group(1))
-                if len(ident) >= 4 and ident in elapsed_idents:
-                    print(
-                        f"{rel}:{lineno}: event '{m.group(1)}' created with cudaEventDisableTiming "
-                        f"matches identifier used in cudaEventElapsedTime(...) under {parent}",
-                        file=sys.stderr,
-                    )
-                    bad += 1
+        stripped_text = "\n".join(stripped_lines)
+        for m in DISABLE_TIMING_RE.finditer(stripped_text):
+            ident = base_ident(m.group(1))
+            if len(ident) >= 4 and ident in elapsed_idents:
+                lineno = stripped_text.count("\n", 0, m.start()) + 1
+                print(
+                    f"{rel}:{lineno}: event '{m.group(1)}' created with cudaEventDisableTiming "
+                    f"matches identifier used in cudaEventElapsedTime(...) under {parent}",
+                    file=sys.stderr,
+                )
+                bad += 1
 
     if bad:
         print(f"cuda streams/events: {bad} issue(s) found (tools/check_cuda_streams_events.py)", file=sys.stderr)

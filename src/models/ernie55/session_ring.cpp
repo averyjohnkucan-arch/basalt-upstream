@@ -82,7 +82,7 @@ bool ErnieSession::ring_open(int want_cap, bool allow_shrink) {
     }
     if (!ring_) return false;
     // the whole ring starts zeroed, the read-past bytes above the last slot of slot 1 included
-    if (cudaMemset(ring_, 0, expert_ring_bytes(cap)) != cudaSuccess) {
+    if (cudaMemsetAsync(ring_, 0, expert_ring_bytes(cap), stream_) != cudaSuccess) {
         cudaGetLastError();
         cudaFree(ring_);
         ring_ = nullptr;

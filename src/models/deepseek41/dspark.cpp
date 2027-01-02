@@ -58,7 +58,7 @@ void DsparkDrafter::attach_vhead_proxy(bool allow_owned) {
     const size_t wsb = kernels::q6k_vhead_scratch_bytes();
     if (d.head_on_main) {
         if (!d.main.vhead_proxy() || d.vhead_ws) return;
-        if (cudaMalloc(&d.vhead_ws, wsb) != cudaSuccess || cudaMemset(d.vhead_ws, 0, wsb) != cudaSuccess) {
+        if (cudaMalloc(&d.vhead_ws, wsb) != cudaSuccess || cudaMemsetAsync(d.vhead_ws, 0, wsb, d.st) != cudaSuccess) {
             if (d.vhead_ws) {
                 cudaFree(d.vhead_ws);
                 d.vhead_ws = nullptr;
