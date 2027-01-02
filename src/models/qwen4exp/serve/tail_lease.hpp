@@ -8,6 +8,9 @@
 
 namespace basalt::models::qwen4exp::serve {
 
+/// Minimum free VRAM spare (128 MiB) kept above a lazily resident free-VRAM vision encoder arena.
+inline constexpr size_t kTensorVisionSpare = (size_t) 128 << 20;
+
 /// True when any slot currently holds a non-zero M-RoPE image position range (actively reading picture rows).
 /// Multimodal sessions that have finished reading images return their range to 0 and shift the identity rows
 /// on both chains, so they remain eligible for 2-card pipelined batching.

@@ -5,6 +5,7 @@
 #include "../load/split_budget.hpp"
 #include "admission.hpp"
 #include "engine.hpp"
+#include "tail_lease.hpp"
 #include "pool_floor_room.hpp"
 #include "regrow_refill.hpp"
 
@@ -640,7 +641,28 @@ bool Engine::graph_room_side(const KvSide& sd, uint64_t bytes, std::string& e, c
                                 bool allow_pipe_give_back) {
     basalt::core::ExpertCache& xc = *sd.cache;
     kv_short = false;
-    if (kv_floor <= 0) return true;
+    if (kv_floor <= 0) {
+        if (tp.active && vis_tp_buf != nullptr) {
+            const basalt::core::OnDevice on_vis(tp.dev);
+            size_t free_b = 0, total_b = 0;
+            if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess ||
+                !vision_free_vram_fits(free_b, kTensorVisionSpare, bytes)) {
+                (void) cudaGetLastError();
+                vis_evict_free_vram();
+            }
+        } else if (sd.idx == 0 && vis_own_buf != nullptr) {
+            const basalt::core::OnDevice on0(home_dev());
+            const uint64_t reserve = ((uint64_t) std::max<int64_t>(0, o.vram_reserve_mib) << 20) +
+                                     (uint64_t) std::max<int64_t>(0, keep_free);
+            size_t free_b = 0, total_b = 0;
+            if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess ||
+                !vision_free_vram_fits(free_b, reserve, bytes)) {
+                (void) cudaGetLastError();
+                vis_evict_free_vram();
+            }
+        }
+        return true;
+    }
     // the side's own card, so the free memory read is that card's (side 0 is CUDA0)
     std::optional<basalt::core::OnDevice> dev_on;
     if (sd.dev >= 0) dev_on.emplace(sd.dev);

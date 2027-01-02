@@ -135,7 +135,8 @@ uint64_t Engine::slot_preempt_room_wanted(int b, int64_t positions, int64_t prom
         }
         if (gain == 0) continue;
         const basalt::core::OnDevice on(sd.dev);
-        const int64_t room = read_kv_vram_room(k, ((int64_t) o.vram_reserve_mib << 20) + pool_headroom());
+        const int64_t room = read_kv_vram_room(k, ((int64_t) o.vram_reserve_mib << 20) + pool_headroom()) +
+                             (k == 0 && vis_own_buf != nullptr ? (int64_t) vis_own_bytes : 0);
         const int64_t mapped = sd.cache->mapped_bytes();
         const int64_t full_b = sd.cache->full_bytes();
         const auto project_slots = [&](int64_t delta) -> int64_t {

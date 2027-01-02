@@ -28,7 +28,6 @@ namespace basalt::models::qwen4exp::serve {
 using basalt::model::Result;
 using basalt::model::Status;
 
-constexpr size_t kTensorVisionSpare = (size_t) 128 << 20;
 constexpr size_t kPairVisionSpare = (size_t) 192 << 20;
 
 // ---- the table's rows
@@ -444,7 +443,8 @@ bool Engine::vis_attach(int64_t tokens, std::string& e) {
                                                          row0, row1, file_refill);
     };
     int64_t k = serve_loans::cache_slots_for(*p.cache, need), room = lendable(false);
-    if (need_kv_giveback(k, room) && kv_floor > 0 && p.cache->segmented() && need <= (uint64_t) p.cache->full_bytes()) {
+    if (need_kv_giveback(k, room) && kv_floor > 0 && p.cache->segmented() &&
+        p.cache->mapped_bytes() < p.cache->full_mapped_bytes() && need <= (uint64_t) p.cache->full_bytes()) {
         // The encoder is on CUDA0. Return only the backing beyond its sessions' live cells, then regrow
         // the cache after each trim so there is no need to touch a different card's KV or evict a conversation.
         std::vector<basalt::program::KvHold> holds;
@@ -532,7 +532,7 @@ bool Engine::vis_evict_free_vram() {
 // the encoder leaves the lent slots and their experts go back. A refill that fails leaves the slots lent and their experts
 // off the card: what next needs every loan home (an image, a KV move, VRAM) tries it again, and a prompt read may take
 // the slots over.
-void Engine::vis_detach() {
+void Engine::vis_detach(bool refill) {
     if (tp.active) {
         const basalt::core::OnDevice on_vis(tp.dev);
         if (vis_attached_tokens > 0) vis_enc.detach();
@@ -544,8 +544,10 @@ void Engine::vis_detach() {
         return;
     }
     if (vis_evict_free_vram()) {
-        std::string e;
-        if (!vis_loan_return(e)) basalt::log::error("basalt serve", "%s", e.c_str());
+        if (refill) {
+            std::string e;
+            if (!vis_loan_return(e)) basalt::log::error("basalt serve", "%s", e.c_str());
+        }
         return;
     }
     if (pf_parts.empty()) return;
@@ -556,6 +558,7 @@ void Engine::vis_detach() {
     // a prompt read's loan refused the encoder: its slots, chunk and layout stay the read's
     if (basalt::program::prompt_loan_out(p.lent.size(), p.lent_chunk)) return;
     p.first_now = -1;   // the encoder wrote over the prompt path's buffers: its next loan lays them out again
+    if (!refill) return;
     std::string e;
     if (!vis_loan_return(e)) basalt::log::error("basalt serve", "%s", e.c_str());
 }
@@ -567,7 +570,7 @@ void Engine::vis_finish_command() {
         size_t free_b = 0, total_b = 0;
         const cudaError_t mem = basalt::core::gpu_mem_info(&free_b, &total_b);
         if (mem != cudaSuccess) (void) cudaGetLastError();
-        if (mem == cudaSuccess && vision_lazy_keep_ok(free_b, kTensorVisionSpare)) return;
+        if (!o.reproducible && mem == cudaSuccess && vision_lazy_keep_ok(free_b, kTensorVisionSpare)) return;
         vis_detach();
         return;
     }

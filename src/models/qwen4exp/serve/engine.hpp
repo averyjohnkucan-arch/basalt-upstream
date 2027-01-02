@@ -387,7 +387,7 @@ private:
     std::vector<VisImg> vis_head_imgs(int b, int64_t pos) const;
     void size_vision();   ///< snapshot the room for image encodes after startup allocations
     bool vis_attach(int64_t tokens, std::string& e);
-    void vis_detach();
+    void vis_detach(bool refill = true);
     void vis_finish_command();
     bool vis_evict_free_vram();
     bool vis_loan_return(std::string& e);

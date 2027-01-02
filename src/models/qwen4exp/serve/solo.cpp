@@ -9,6 +9,7 @@
 #include "basalt/models/qwen4exp/shape.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "session.hpp"
+#include "tail_lease.hpp"
 
 #include <utility>
 
@@ -56,11 +57,23 @@ bool Engine::solo_enter(int b, int64_t pos) {
             basalt::core::gpu_mem_info(&fb, &tb);
             const int64_t keep = sets == 0 ? (int64_t) vram_floor_mib() << 20
                                            : ((int64_t) o.vram_reserve_mib << 20) + o.first_request_bytes + kSoloSpareBytes;
+            if (kv_floor <= 0 && (int64_t) fb < keep + (int64_t) kSoloGraphBytes &&
+                vis_own_buf != nullptr && vis_evict_free_vram())
+                basalt::core::gpu_mem_info(&fb, &tb);
             fresh = (kv_floor > 0 || (int64_t) fb >= keep + (int64_t) kSoloGraphBytes) && graph_room(kSoloGraphBytes, e);
             if (!fresh && sets == 0 && e.empty() && !solo_short_noted_) {   // (graph_room names its own refusal)
                 solo_short_noted_ = true;
                 e = "no room for their graphs (" + std::to_string(fb >> 20) + " MiB of VRAM free, they take " +
                     std::to_string(kSoloGraphBytes >> 20) + " MiB above the " + std::to_string(vram_floor_mib()) + " MiB floor)";
+            }
+        }
+        if (tp.active && vis_tp_buf != nullptr && fresh) {
+            const basalt::core::OnDevice on_vis(tp.dev);
+            size_t free_b = 0, total_b = 0;
+            if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess ||
+                !vision_free_vram_fits(free_b, kTensorVisionSpare, (uint64_t) kSoloGraphBytes)) {
+                (void) cudaGetLastError();
+                vis_evict_free_vram();
             }
         }
         if ((!fresh && alike == 0) || !ver.warm_session(view, e, fresh) ||

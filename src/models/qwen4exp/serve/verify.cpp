@@ -5,6 +5,7 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "engine.hpp"
 #include "pool_floor_room.hpp"
+#include "tail_lease.hpp"
 #include "../cli/kv_batch.hpp"
 #include "../load/late_bytes.hpp"
 #include "basalt/core/load_progress.hpp"
@@ -403,6 +404,20 @@ int Engine::capture_windows() {
     ver_b.graph_room = [this](uint64_t bytes, std::string& e) {
         return graph_room(bytes, e, "batch window graphs", nullptr, false);
     };
+    if (tp.active) {
+        tp.ver.graph_room = [this](uint64_t bytes, std::string&) {
+            if (vis_tp_buf != nullptr) {
+                const basalt::core::OnDevice on_vis(tp.dev);
+                size_t free_b = 0, total_b = 0;
+                if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess ||
+                    !vision_free_vram_fits(free_b, kTensorVisionSpare, bytes)) {
+                    (void) cudaGetLastError();
+                    vis_evict_free_vram();
+                }
+            }
+            return true;
+        };
+    }
     // A single DFlash series slot always runs on its bound view (solo_enter) or a batch
     // window, never on the home session. warm_solo_graphs captures that view before READY.
     const bool bound_only = df_on && o.batch == 1 && !solo() && o.window_rows > o.spec;

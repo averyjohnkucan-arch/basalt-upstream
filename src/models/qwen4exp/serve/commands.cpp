@@ -191,7 +191,7 @@ Engine::~Engine() {
     if (loan_return_.worker.joinable()) loan_return_.worker.join();
     ba_join();
     aux_vis_detach();
-    vis_detach();
+    vis_detach(false);
     {
         const basalt::core::OnDevice on0(0);
         if (adapt_stream != nullptr) (void) cudaStreamSynchronize(adapt_stream);
