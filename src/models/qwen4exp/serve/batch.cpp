@@ -6,6 +6,7 @@
 #include "basalt/core/window_clock.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "session.hpp"
+#include "tail_lease.hpp"
 
 #include <algorithm>
 
@@ -28,6 +29,7 @@ bool Engine::round_begin(int running, std::string& e) {
     // loan-protected experts would pick different victims than the synchronous refill's restored residency.
     if ((loan_return_.residency_pending || (o.batch > 1 && (loan_return_.state.active() || !loan_return_.failed.empty()))) &&
         !finish_loan_return(true, e)) return false;
+    if (!vis_loan_return(e)) return false;
     if (pipe_since_upkeep_ > 0) {   // round_begin runs only on the serial path, so a count here is exactly one drain
         ++bt_drain;
         if (pipe_since_upkeep_ >= Engine::kPipeUpkeepJobs) ++bt_drain_upkeep;
@@ -173,7 +175,7 @@ bool Engine::round_begin(int running, std::string& e) {
         // held captures nothing)
         int why = 0, why_v = -1, why_r = 0;
         if (!pipe_batch_on || n_stages != 2) why = 1;
-        else if (std::any_of(vis_slot.begin(), vis_slot.end(), [](const SlotVision& s) { return !s.imgs.empty(); })) why = 2;
+        else if (pipe_batch_vision_blocks(vis_slot)) why = 2;
         else if (xq_stage != 0 || ba_job || !pending.empty()) why = 3;
         else if (!pipe_experts_home()) why = 7;
         else {
@@ -189,7 +191,7 @@ bool Engine::round_begin(int running, std::string& e) {
         }
         pipe_ok_ = why == 0;
         if (pipe_batch_on && !o.diag_batch_check && why != pipe_why_) {   // once per change
-            static const char* const text[8] = {"on", "off: no second chain", "off: pictures are loaded (the image positions reach one chain)",
+            static const char* const text[8] = {"on", "off: no second chain", "off: a slot holds an image position range (picture rows reach one chain)",
                                                 "off: an expert swap is in flight", "off: a verifier's windows ring the host (not zero-doorbell)",
                                                 "off: a slot's K/V is streamed", "off: a row count's graphs are not captured",
                                                 "off: experts are out of VRAM"};
@@ -322,6 +324,7 @@ bool Engine::slot_windows_s0(Session* const* ss, const basalt::model::DecodeRequ
     }
     // A multi-slot server waits for the whole publication, never routing around a missing expert.
     if (!finish_loan_return(o.batch > 1 || !ver.loan_cpu_misses(R), e)) return false;
+    if (!vis_loan_return(e)) return false;
     w.n = n;
     w.R = R;
     w.w0 = Clock::now();

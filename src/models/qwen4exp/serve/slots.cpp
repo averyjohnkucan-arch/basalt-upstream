@@ -113,6 +113,7 @@ Result Engine::ensure_slot_backed(int b, int64_t end_pos) {
         if (have >= 0 && have < end_pos) { short_cells = true; break; }
     }
     if (!short_cells) return {};
+    if (std::string le; !vis_loan_return(le)) return {Status::Error, le};
     for (const PfPart& p : pf_parts)
         if (!p.lent.empty())
             return {Status::Error, "elastic KV: slot " + std::to_string(b) + " backing is shorter than write span " +
@@ -470,7 +471,7 @@ uint64_t Engine::slot_room_wanted(int b, int64_t positions) {
         const int64_t need = add + unmapped;
         if (need <= 0) continue;
         const basalt::core::OnDevice on(sd.dev);
-        const int64_t room = room_above_reserve(k);
+        const int64_t room = room_above_reserve(k) + (k == 0 && vis_own_buf != nullptr ? (int64_t) vis_own_bytes : 0);
         if (need > room) want = std::max<uint64_t>(want, (uint64_t) (need - room));
     }
     return want;
@@ -510,7 +511,8 @@ int Engine::slot_kv_fits_after(int b, int64_t positions, int freed_b) {
             if (sd.cache->segmented()) {
                 // Drafter rings allocate via graph_room_side: driver VRAM only (never KV floor pages) and no cache
                 // eviction while resident peers remain.
-                const int64_t base_vram = read_kv_vram_room(0, (int64_t) o.vram_reserve_mib << 20);
+                const int64_t base_vram = read_kv_vram_room(0, (int64_t) o.vram_reserve_mib << 20) +
+                                          (vis_own_buf != nullptr ? (int64_t) vis_own_bytes : 0);
                 const int64_t cache_spare = (int64_t) gran * basalt::program::kv_cache_spare_granules(
                     sd.cache->mapped_bytes(), (int64_t) gran, std::min<int64_t>(base_floor, sd.cache->full_slots()),
                     [&](int64_t keep) { return sd.cache->slots_after_shrink(keep); });

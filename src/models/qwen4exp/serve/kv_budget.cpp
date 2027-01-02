@@ -150,7 +150,8 @@ int64_t Engine::kv_spare_bytes(const KvSide& sd, int64_t floor_slots) {
     const basalt::core::OnDevice on(sd.dev);
     // signed, as kv_fit reads it: VRAM short of the reserve and the headroom comes back out of the cache's tail before
     // the tail pays for any cell
-    int64_t spare = read_kv_vram_room(sd.idx, ((int64_t) o.vram_reserve_mib << 20) + pool_headroom());
+    int64_t spare = read_kv_vram_room(sd.idx, ((int64_t) o.vram_reserve_mib << 20) + pool_headroom()) +
+                    (sd.idx == 0 && vis_own_buf != nullptr ? (int64_t) vis_own_bytes : 0);
     if (sd.cache->segmented()) {
         const int64_t gran = (int64_t) std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
         const int64_t floor = floor_slots >= 0 ? floor_slots : cache_floor_slots_side(sd);

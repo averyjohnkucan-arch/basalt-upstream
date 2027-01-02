@@ -5,6 +5,7 @@
 #include "../load/split_budget.hpp"
 #include "admission.hpp"
 #include "engine.hpp"
+#include "tail_lease.hpp"
 #include "pool_floor_room.hpp"
 #include "regrow_refill.hpp"
 
@@ -102,6 +103,7 @@ bool Engine::kv_drain(std::string& e, bool allow_reloan) {
         return false;
     apply_pending(true);
     if (!xq_drain()) { e = "elastic KV: an adaptive swap failed"; return false; }
+    vis_evict_free_vram();
     if (!vis_loan_return(e)) return false;
     bool any_lent = false;
     for (const PfPart& p : pf_parts) any_lent = any_lent || !p.lent.empty();
@@ -185,6 +187,8 @@ bool Engine::cache_regrow_side(const KvSide& sd, std::string& e) {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
     const int64_t cushion = basalt::platform::gpu_memory_pages() ? (64LL << 20) : 0;   // absorb paged-driver jitter without thrashing
+    if (sd.idx == 0 && xc.mapped_bytes() < xc.full_mapped_bytes() && vis_own_buf != nullptr)
+        vis_evict_free_vram();
     const int64_t room = xc.mapped_bytes() >= xc.full_mapped_bytes() ? 0 :
         read_kv_vram_room(sd.idx, ((int64_t) o.vram_reserve_mib << 20) + pool_headroom() + cushion);
     if (room <= 0 && !owed) return true;
@@ -412,6 +416,9 @@ bool Engine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_
     int64_t room = read_kv_vram_room(sd.idx, reserve_b);
     // a grow fits the room when its new device memory does; one the floor's free pages cover takes none
     const auto in_room = [&](int64_t a) { return a <= room || (a == 0 && pool_floor_free(sd.idx) > 0); };
+    if (!in_room(add) && ((sd.idx == 0 && vis_own_buf != nullptr) || (tp.active && vis_tp_buf != nullptr)) &&
+        vis_evict_free_vram())
+        room = read_kv_vram_room(sd.idx, reserve_b);
     if (!shrink && !in_room(add)) { e.clear(); return false; }
     // Slots running together prefer to keep every expert resident: one expert out of VRAM puts the
     // zero-doorbell windows back on host-planned rows. A grow past the free room first takes the
@@ -634,7 +641,28 @@ bool Engine::graph_room_side(const KvSide& sd, uint64_t bytes, std::string& e, c
                                 bool allow_pipe_give_back) {
     basalt::core::ExpertCache& xc = *sd.cache;
     kv_short = false;
-    if (kv_floor <= 0) return true;
+    if (kv_floor <= 0) {
+        if (tp.active && vis_tp_buf != nullptr) {
+            const basalt::core::OnDevice on_vis(tp.dev);
+            size_t free_b = 0, total_b = 0;
+            if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess ||
+                !vision_free_vram_fits(free_b, kTensorVisionSpare, bytes)) {
+                (void) cudaGetLastError();
+                vis_evict_free_vram();
+            }
+        } else if (sd.idx == 0 && vis_own_buf != nullptr) {
+            const basalt::core::OnDevice on0(home_dev());
+            const uint64_t reserve = ((uint64_t) std::max<int64_t>(0, o.vram_reserve_mib) << 20) +
+                                     (uint64_t) std::max<int64_t>(0, keep_free);
+            size_t free_b = 0, total_b = 0;
+            if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess ||
+                !vision_free_vram_fits(free_b, reserve, bytes)) {
+                (void) cudaGetLastError();
+                vis_evict_free_vram();
+            }
+        }
+        return true;
+    }
     // the side's own card, so the free memory read is that card's (side 0 is CUDA0)
     std::optional<basalt::core::OnDevice> dev_on;
     if (sd.dev >= 0) dev_on.emplace(sd.dev);
@@ -658,6 +686,16 @@ bool Engine::graph_room_side(const KvSide& sd, uint64_t bytes, std::string& e, c
     int64_t budget_room = kv_vram_room(sd.idx, (int64_t) free_b, reserve);
     int64_t room = planned ? budget_room : std::max<int64_t>(0, budget_room);
     const int64_t add = (int64_t) bytes;
+    if (add > room && ((sd.idx == 0 && vis_own_buf != nullptr) || (tp.active && vis_tp_buf != nullptr)) &&
+        vis_evict_free_vram()) {
+        if (const cudaError_t me = read_live_free(free_b); me != cudaSuccess) {
+            (void) cudaGetLastError();
+            e = std::string(what) + ": the free VRAM recheck failed (" + cudaGetErrorString(me) + ")";
+            return false;
+        }
+        budget_room = kv_vram_room(sd.idx, (int64_t) free_b, reserve);
+        room = planned ? budget_room : std::max<int64_t>(0, budget_room);
+    }
     if (add <= room || !xc.segmented()) return true;
     // a slot's own allocation waits beside slots that keep every expert resident, as its KV grow does (kv_fit)
     const std::string card = !stages.empty() ? " on CUDA" + std::to_string(sd.idx > 0 ? sd.dev : home_dev()) : std::string();   // a split names the card
