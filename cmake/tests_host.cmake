@@ -39,6 +39,13 @@ target_link_libraries(capture_or_direct_test PRIVATE core ${_gpu_runtime_target}
 basalt_embed_manifest(capture_or_direct_test)
 basalt_cpu_test(NAME capture_or_direct_test COMMAND capture_or_direct_test)
 
+# CUDA 12.4+ conditional while-loop graph (GhostLoop): parity, early-exit break, reuse, and launch microbench (GPU).
+add_executable(graph_while_test tests/core/graph_while_test.cu)
+target_link_libraries(graph_while_test PRIVATE core ${_gpu_runtime_target})
+basalt_embed_manifest(graph_while_test)
+basalt_gpu_test(NAME graph_while_test COMMAND graph_while_test)
+set_tests_properties(graph_while_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+
 # masked and biased redraws use disjoint Philox counters (CPU only).
 add_executable(redraw_counter_test tests/core/redraw_counter_test.cpp)
 target_link_libraries(redraw_counter_test PRIVATE core ${_gpu_runtime_target})

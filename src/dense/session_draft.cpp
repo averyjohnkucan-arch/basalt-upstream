@@ -52,15 +52,19 @@ Result Session::draft_chain(int32_t anchor, int64_t pos, int n, cudaStream_t s) 
     if (st_.tail_cell != pos - 1) return fail(m_.o.arch + ": the drafter has no row before position " + std::to_string((long long) pos));
     n = (int) std::min<int64_t>(std::clamp(n, 1, max_window() - 1), m_.o.max_context - pos - 1);
     std::string err;
-    cudaMemcpyAsync(st_.win_tok, &anchor, sizeof(int32_t), cudaMemcpyHostToDevice, s);
-    const float* hid = st_.tail;
-    const int32_t* tok = st_.win_tok;
-    for (int k = 0; k < n; ++k) {
-        float* out = st_.chain + (size_t) (k & 1) * g_.n_embd;
-        float* lp = st_.lp + (size_t) k * kernels::kLogprobStride;
-        if (!mtp_step(m_, st_, k, hid, tok, pos - 1 + k, out, lp, err, k == 0 ? st_.tail_pos3 : nullptr, s)) return fail(err);
-        hid = out;
-        tok = reinterpret_cast<const int32_t*>(lp + 2);
+    if (!mtp_chain_while(m_, st_, anchor, pos, n, s, err)) {
+        if (!err.empty()) return fail(err);
+        cudaMemcpyAsync(st_.win_tok, &anchor, sizeof(int32_t), cudaMemcpyHostToDevice, s);
+        const float* hid = st_.tail;
+        const int32_t* tok = st_.win_tok;
+        for (int k = 0; k < n; ++k) {
+            float* out = st_.chain + (size_t) (k & 1) * g_.n_embd;
+            float* lp = st_.lp + (size_t) k * kernels::kLogprobStride;
+            if (!mtp_step(m_, st_, k, hid, tok, pos - 1 + k, out, lp, err, k == 0 ? st_.tail_pos3 : nullptr, s))
+                return fail(err);
+            hid = out;
+            tok = reinterpret_cast<const int32_t*>(lp + 2);
+        }
     }
     st_.tail_cell = -1;   // cell pos - 1 holds the right pair now
     n_draft_ = n;

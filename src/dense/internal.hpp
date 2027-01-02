@@ -1,6 +1,7 @@
 // src/dense/internal.hpp - the dense stack's model, session state and forward passes (see basalt/dense/model.hpp).
 #pragma once
 
+#include "basalt/core/graph_while.hpp"
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/dense/model.hpp"
 #include "basalt/kernels/window_gemm.hpp"
@@ -253,6 +254,14 @@ inline int64_t mtp_vocab(const Model& m) {
     return mtp_head_rows(hd.type, hd.rows, m.g.n_vocab);
 }
 
+/// Device-resident launch parameters for the dense MTP chain WhileGraph (GhostLoop).
+struct MtpChainParams {
+    int32_t anchor = 0;
+    int32_t c0 = 0;
+    int32_t rope_delta = 0;
+    int32_t tail_pos3[3] = {};
+};
+
 struct SessionState {
     cudaStream_t stream = nullptr;
     cudaStream_t side = nullptr;                  // the GDN commit, beside the block drafter
@@ -284,6 +293,10 @@ struct SessionState {
     cudaGraphExec_t bd_wg[2] = {};               // single-session block_draft graph ([0] linear, [1] UBTree)
     cudaGraphExec_t bctx_wg[kWindow + 1] = {};   // block_ctx_window graph per row count n
     cudaGraphExec_t mtp_wg[kWindow] = {};        // the drafter chain's step k (one row), captured on its first run
+    core::WhileGraph mtp_while;                  // single conditional while-loop graph for the whole MTP chain
+    MtpChainParams* mtp_while_params = nullptr;  // device staging for mtp_while (24 bytes, lazily allocated)
+    bool mtp_while_warm = false;                 // true once kernels have been loaded by a direct run
+    bool mtp_while_failed = false;               // true if while-loop capture failed (falls back to mtp_wg)
     // the drafter (null without one): its KV, the last window's normed hidden rows, and the row waiting for the
     // token after it (cell tail_cell, -1 none)
     uint16_t *mtp_kc = nullptr, *mtp_vc = nullptr;
@@ -402,6 +415,15 @@ bool mtp_window(Model& m, SessionState& st, const float* hid, const int32_t* tok
 /// run, whose positions come from the device like a decode window's.
 bool mtp_step(Model& m, SessionState& st, int k, const float* hid, const int32_t* tok, int64_t c0, float* out, float* lp_row,
               std::string& err, const int32_t* pos3 = nullptr, cudaStream_t stream = nullptr);
+/// Run all `n` steps of a session's MTP draft chain in a single CUDA 12.4+ `cudaGraphCondTypeWhile` launch
+/// (GhostLoop). Returns true if the while-loop graph handled the rollout; returns false (leaving `err` empty
+/// on benign fallback such as unsupported CUDA/runtime opt-out/first warm-up, or non-empty on a hard error) so
+/// the caller can fall back to the per-step `mtp_step` loop.
+bool mtp_chain_while(Model& m, SessionState& st, int32_t anchor, int64_t pos, int n, cudaStream_t stream, std::string& err);
+void launch_mtp_chain_prelude(const MtpChainParams* params, int32_t* bounds, int32_t* pos0, int32_t* pos3, int32_t* tok,
+                              cudaStream_t s);
+void launch_mtp_chain_step(const MtpChainParams* params, const core::WhileControl* ctrl, const float* lp_in, float* lp_out,
+                           int32_t* tok, int32_t* pos0, int32_t* pos3, cudaStream_t s);
 /// One drafter step (mtp_step) for S sessions at once, a row each: row i reads `hid` (device [n_embd]) and the token at `tok`
 /// (device), at cell c0 of its session's drafter cache (`pos3`: its rope position, null: text), and leaves its output row
 /// in `out` and its pick in `lp` (row_logprobs layout). Each row's bits are its mtp_step's: the drafter's products, norms and

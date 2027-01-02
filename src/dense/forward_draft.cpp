@@ -397,4 +397,66 @@ bool mtp_step(Model& m, SessionState& st, int k, const float* hid, const int32_t
     return cuda_ok("drafter", err);
 }
 
+bool mtp_chain_while(Model& m, SessionState& st, int32_t anchor, int64_t pos, int n, cudaStream_t stream, std::string& err) {
+    err.clear();
+    if (!core::WhileGraph::supported() || st.mtp_while_failed || n < 1 || n >= kWindow) return false;
+    const cudaStream_t s = stream ? stream : st.stream;
+    if (s != st.stream) return false;
+    // First rollout runs the standard per-step path so kernels load lazily before graph capture.
+    if (!st.mtp_while_warm) {
+        st.mtp_while_warm = true;
+        return false;
+    }
+
+    if (!st.mtp_while.valid()) {
+        if (!st.mtp_while_params) {
+            if (cudaMalloc(&st.mtp_while_params, sizeof(MtpChainParams)) != cudaSuccess) {
+                (void) cudaGetLastError();
+                st.mtp_while_failed = true;
+                return false;
+            }
+        }
+        WindowScratch& b = m.ws;
+        const size_t h_bytes = static_cast<size_t>(m.g.n_embd) * sizeof(float);
+        auto prelude = [&](void* cap_s, core::WhileControl*, std::string&) -> bool {
+            cudaStream_t cs = static_cast<cudaStream_t>(cap_s);
+            launch_mtp_chain_prelude(st.mtp_while_params, b.bounds, b.pos0, b.pos, st.win_tok, cs);
+            cudaMemcpyAsync(st.chain, st.tail, h_bytes, cudaMemcpyDeviceToDevice, cs);
+            return true;
+        };
+        auto body = [&](void* cap_s, core::WhileControl* ctrl_dev, std::string&) -> bool {
+            cudaStream_t cs = static_cast<cudaStream_t>(cap_s);
+            mtp_body(m, st, st.chain, st.win_tok, 1, 0, st.chain, b.lp, cs);
+            launch_mtp_chain_step(st.mtp_while_params, ctrl_dev, b.lp, st.lp, st.win_tok, b.pos0, b.pos, cs);
+            return true;
+        };
+        std::string cap_err;
+        if (!st.mtp_while.capture(s, prelude, body, cap_err)) {
+            (void) cudaGetLastError();
+            basalt::log::warn("basalt dense", "MTP while-loop graph capture failed (%s); falling back to per-step graphs",
+                              cap_err.c_str());
+            st.mtp_while_failed = true;
+            return false;
+        }
+        // Release per-step graphs captured during the warm-up rollout now that the while-loop graph owns the chain.
+        for (cudaGraphExec_t& e : st.mtp_wg) {
+            if (e) {
+                cudaGraphExecDestroy(e);
+                e = nullptr;
+            }
+        }
+    }
+
+    if (m.ws_done) cudaStreamWaitEvent(s, m.ws_done, 0);
+    const MtpChainParams hp{anchor, static_cast<int32_t>(pos - 1), static_cast<int32_t>(st.rope_delta),
+                            {st.tail_pos3[0], st.tail_pos3[1], st.tail_pos3[2]}};
+    if (cudaMemcpyAsync(st.mtp_while_params, &hp, sizeof(hp), cudaMemcpyHostToDevice, s) != cudaSuccess) {
+        cuda_ok("drafter while params", err);
+        return false;
+    }
+    if (!st.mtp_while.launch(s, n, err)) return false;
+    if (m.ws_done) cudaEventRecord(m.ws_done, s);
+    return cuda_ok("drafter while", err);
+}
+
 }  // namespace basalt::dense
