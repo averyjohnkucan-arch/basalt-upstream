@@ -115,6 +115,15 @@ target_link_libraries(sm120_dual_basis_parity PRIVATE window_gemm kernels artifa
 basalt_cpu_test(NAME sm120_dual_basis_host COMMAND sm120_dual_basis_parity --cpu-only)
 basalt_gpu_test(NAME sm120_dual_basis_parity COMMAND sm120_dual_basis_parity)
 set_tests_properties(sm120_dual_basis_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+
+# dynamic 2:4 activation peeling and sparse tensor-core GEMM (peelsp24): CPU exactness + GPU parity/microbench
+add_executable(peelsp24_test tests/kernels/peelsp24_test.cu)
+set_target_properties(peelsp24_test PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
+target_link_libraries(peelsp24_test PRIVATE kernels ${_gpu_runtime_target})
+basalt_cpu_test(NAME peelsp24_cpu_test COMMAND peelsp24_test --cpu-only)
+set_tests_properties(peelsp24_cpu_test PROPERTIES TIMEOUT 60)
+basalt_gpu_test(NAME peelsp24_test COMMAND peelsp24_test)
+set_tests_properties(peelsp24_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 add_executable(gqa_attn_parity
     tests/kernels/gqa_attn_parity.cpp
     tests/kernels/gqa_attn_parity_window.cpp)
