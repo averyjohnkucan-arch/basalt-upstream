@@ -411,7 +411,7 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
         read_index_[i] = read;
         read_ptrs_[i] = &read_states_[read];
         read_experts_[read] = e;
-        blobs_.push_back({blob_off_at(layer, e), blob_bytes_at(layer, e), place_ptr(layer, slot), &read_states_[read]});
+        blobs_.push_back({blob_off_at(layer, e), blob_bytes_at(layer, e), place_ptr(layer, slot, e), &read_states_[read]});
         reading[i] = true;
     }
     if (blobs_.empty()) return true;

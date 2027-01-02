@@ -12,6 +12,7 @@
 #include "basalt/kernels/cuda_launch.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/sm120_dual_basis.hpp"
 #include "basalt/throw.hpp"
 #include "mx_mma.cuh"
 #include "native_mmvq_mx_cpasync.cuh"
@@ -769,6 +770,42 @@ bool native_mxfp8_full32(const uint8_t* w, const void* xq, float* y, int K, int 
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
         basalt::throw_runtime("MXFP8 full32 launch: %s", cudaGetErrorString(e));
     return true;
+}
+
+void mx8_dual_e4m3_sm120(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
+
+void native_mxfp8_mmvq_dual_e4m3(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols,
+                                 void* stream) {
+    if (n_in <= 0 || n_in % 128 != 0)
+        basalt::throw_invalid("native_mxfp8_mmvq_dual_e4m3 requires n_in a positive multiple of 128");
+    if (n_out <= 0 || n_out % kRowsPerBlock != 0)
+        basalt::throw_invalid("native_mxfp8_mmvq_dual_e4m3 requires n_out a positive multiple of 16");
+    if (ncols <= 0) basalt::throw_invalid("native_mxfp8_mmvq_dual_e4m3 requires ncols > 0");
+    if (!weights || !x_q8_1 || !y || (reinterpret_cast<uintptr_t>(weights) & 3u) != 0u ||
+        (reinterpret_cast<uintptr_t>(x_q8_1) & 3u) != 0u || (reinterpret_cast<uintptr_t>(y) & 3u) != 0u)
+        basalt::throw_invalid("native_mxfp8_mmvq_dual_e4m3: null or misaligned pointer");
+
+    const auto s = static_cast<cudaStream_t>(stream);
+    static std::atomic<int> cc_cache[cuda_launch::kMaxDevices];
+    const int dev = cuda_launch::stream_device(s);
+    int cc_major = 0;
+    if (dev >= 0 && dev < cuda_launch::kMaxDevices) {
+        cc_major = cc_cache[dev].load(std::memory_order_acquire);
+        if (cc_major == 0) {
+            int maj = 0;
+            if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && maj > 0) {
+                cc_major = maj;
+                cc_cache[dev].store(cc_major, std::memory_order_release);
+            } else {
+                (void) cudaGetLastError();
+            }
+        }
+    }
+    if (cc_major >= 12) {
+        mx8_dual_e4m3_sm120(weights, x_q8_1, y, n_in, n_out, ncols, stream);
+        return;
+    }
+    launch<46>(weights, x_q8_1, y, n_in, n_out, n_out, ncols, stream);
 }
 
 void native_mxfp8_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
