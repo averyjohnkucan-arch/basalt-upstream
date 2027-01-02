@@ -189,7 +189,7 @@ bool Session::init(std::string& err) {
             return false;
         }
         if (!full.empty() && (full_cs = pooled_.add_cells(full, m_.context(), full_at, err)) == 0) return false;
-        if (!ring.empty() && (ring_cs = pooled_.add_cells(ring, ring_cap, ring_at, err)) == 0) return false;
+        if (!ring.empty() && (ring_cs = pooled_.add_cells(ring, ring_cap, ring_at, err, /*host_vmm=*/false, /*shareable=*/false)) == 0) return false;
     }
     const auto carve = [&](size_t bytes) {
         void* p = fixed;

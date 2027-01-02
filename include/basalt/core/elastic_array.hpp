@@ -58,8 +58,11 @@ public:
     /// Ensures every backed extent overlapping `[offset, backed())` is privately writable (copy-on-write): extents with
     /// sole ownership simply flip back to read-write; shared extents are replaced by fresh private pages copying the full
     /// granule so every cell in a boundary-straddling page stays intact. No-op when `offset >= read_only_end()`.
+    /// When `stream` is null, synchronizes the whole device; when non-null, synchronizes only `stream` (which must be
+    /// the sole stream accessing this array's virtual address range). If `allocated_bytes` is non-null, receives the
+    /// exact physical bytes newly allocated and mapped by this call.
     bool privatize_from(uint64_t offset, uint64_t keep_free, std::string& err, void* stream = nullptr,
-                        KvReservoir* reservoir = nullptr);
+                        KvReservoir* reservoir = nullptr, uint64_t* allocated_bytes = nullptr);
     /// Physical bytes that `privatize_from(offset)` would allocate for still-shared read-only granules (`use_count > 1`).
     uint64_t privatize_bytes(uint64_t offset) const;
     /// False once a new extent's map, clear or release could not be confirmed: the array is not grown or trimmed again.
@@ -81,6 +84,14 @@ public:
     bool plain() const { return plain_; }
     /// The array is backed by host NUMA VMM rather than device VRAM.
     bool host_vmm() const { return host_vmm_; }
+    /// Whether this array was opened with per-granule shareable VMM handles.
+    bool shareable() const { return shareable_; }
+    /// Opaque shared reference to a single physical VMM granule page (keeps the physical handle alive and increments use_count).
+    using PageRef = std::shared_ptr<const void>;
+    /// Number of mapped extents currently held.
+    size_t extent_count() const { return extents_.size(); }
+    /// Shared reference to the physical page at granule index `idx` (null if out of range, plain, or non-granule extent).
+    PageRef page_ref(size_t idx) const;
 
 private:
     friend struct ::HostKvCopyTestAccess;
