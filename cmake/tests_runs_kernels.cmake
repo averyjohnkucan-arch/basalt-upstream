@@ -90,6 +90,14 @@ target_include_directories(narrow_bf16_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR
 target_link_libraries(narrow_bf16_parity PRIVATE ${_gpu_runtime_target})
 basalt_gpu_test(NAME narrow_bf16_parity COMMAND narrow_bf16_parity)
 set_tests_properties(narrow_bf16_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+# RoPE-phase-invariant spectral zonotope KV attention skipping: CPU certification + GPU parity & 32K/64K/128K bench
+add_executable(zonoflash_test tests/kernels/zonoflash_test.cu)
+target_include_directories(zonoflash_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})
+target_link_libraries(zonoflash_test PRIVATE kernels warnings ${_gpu_runtime_target})
+basalt_cpu_test(NAME zonoflash_cpu_test COMMAND zonoflash_test --cpu-only)
+set_tests_properties(zonoflash_cpu_test PROPERTIES TIMEOUT 120)
+basalt_gpu_test(NAME zonoflash_test COMMAND zonoflash_test)
+set_tests_properties(zonoflash_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 add_executable(gqa_attn_parity
     tests/kernels/gqa_attn_parity.cpp
     tests/kernels/gqa_attn_parity_window.cpp)
