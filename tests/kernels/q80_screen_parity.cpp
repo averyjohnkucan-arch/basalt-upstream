@@ -203,7 +203,8 @@ int main(int argc, char** argv) {
                     trials, rows, miss, miss_cpu, ties, bits ? "FAIL" : "bitwise", bits, again ? "DIFFERS" : "same", max_abs, max_rel);
         if (miss > trials / 100 || bits || again || max_rel > 1e-5) fail = 1;
     }
-    // 2. a tie: row lo (below hi) holds hi's bytes; the planted row is hi
+    // 2. ties: (a) a single duplicate row below the planted one; (b) all-zero activation (every row tied at 0.0,
+    // exercising kth_key early-exit on duplicate ties). Both must deterministically take the lowest row.
     {
         const int lo = 1000, hi = rows - 77;
         std::memcpy(&h.hw[(size_t) lo * rb], &h.hw[(size_t) hi * rb], rb);
@@ -217,6 +218,15 @@ int main(int argc, char** argv) {
         const bool ok = id[0] == lo && id[2] == lo;
         std::printf("tie between rows %d and %d: screen %d, replaced path %d: %s\n", lo, hi, id[0], id[2], ok ? "ok" : "FAIL");
         if (!ok) fail = 1;
+
+        ck(cudaMemsetAsync(b.x, 0, (size_t) n_in * 4, s), "zero x");
+        run_both(h, b, s);
+        ck(cudaStreamSynchronize(s), "zero tie sync");
+        ck(cudaMemcpy(id, b.id, 12, cudaMemcpyDeviceToHost), "zero tie id");
+        const bool all_tied_ok = id[0] == 0 && id[1] == 0 && id[2] == 0;
+        std::printf("all-tied top1 (kth_key early-exit on >64 ties): screen %d/%d, replaced %d: %s\n", id[0], id[1], id[2],
+                    all_tied_ok ? "ok" : "FAIL");
+        if (!all_tied_ok) fail = 1;
     }
     // 3. unplanted random activations
     {
@@ -285,12 +295,18 @@ int main(int argc, char** argv) {
         ck(cudaStreamSynchronize(s), "topk 40");
         ck(cudaMemcpy(ref.data(), o40, ref.size() * 4, cudaMemcpyDeviceToHost), "ref");
         int differ = 0;
-        for (const int T : {1, 3, 8, 9, 16, 17, 31, 32, 33, 40, 100}) {
+        for (const int T : {1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 17, 31, 32, 33, 40, 100}) {
             k::q80_screen_topk(h.screen, h.w, xq40, n_in, h.rows, T, KK, tscratch, o40, STRIDE, s);
             ck(cudaStreamSynchronize(s), "topk T");
             ck(cudaMemcpy(got.data(), o40, (size_t) T * STRIDE * 4, cudaMemcpyDeviceToHost), "got");
             for (int c = 0; c < T; ++c)
                 differ += std::memcmp(&got[(size_t) c * STRIDE], &ref[(size_t) c * STRIDE], (2 + 2 * KK) * 4) != 0;
+        }
+        for (int c = 0; c < 8; ++c) {
+            k::q80_screen_topk(h.screen, h.w, (const char*) xq40 + (size_t) c * xbytes, n_in, h.rows, 1, KK, tscratch, o1, STRIDE, s);
+            ck(cudaStreamSynchronize(s), "topk 1 (T=1..8)");
+            ck(cudaMemcpy(one.data(), o1, STRIDE * 4, cudaMemcpyDeviceToHost), "one");
+            differ += std::memcmp(one.data(), &ref[(size_t) c * STRIDE], (2 + 2 * KK) * 4) != 0;
         }
         for (int c = 0; c < TMAX; c += 37) {
             k::q80_screen_topk(h.screen, h.w, (const char*) xq40 + (size_t) c * xbytes, n_in, h.rows, 1, KK, tscratch, o1, STRIDE, s);
@@ -308,28 +324,32 @@ int main(int argc, char** argv) {
         std::printf("topk columns: T-column calls against the widest call and one-column calls: %s (%d differ); hash %016llx\n",
                     differ ? "FAIL" : "bitwise", differ, (unsigned long long) hash);
         if (differ) fail = 1;
-        {   // cold timing of the widest call (L2 flushed between calls)
+        {   // cold timing of T=4, T=8 (1-pass mma.m16n8k32.s8) and widest call (L2 flushed between calls)
             void* fl = nullptr;
             ck(cudaMalloc(&fl, 512u << 20), "fl");
             cudaEvent_t t0, t1;
             cudaEventCreate(&t0);
             cudaEventCreate(&t1);
-            std::vector<float> ms;
-            for (int rep = 0; rep < 9; ++rep) {
-                cudaMemsetAsync(fl, rep, 512u << 20, s);
-                cudaEventRecord(t0, s);
-                k::q80_screen_topk(h.screen, h.w, xq40, n_in, h.rows, TMAX, KK, tscratch, o40, STRIDE, s);
-                cudaEventRecord(t1, s);
-                ck(cudaEventSynchronize(t1), "time");
-                float m = 0;
-                cudaEventElapsedTime(&m, t0, t1);
-                ms.push_back(m);
+            for (const int tc : {4, 8, TMAX}) {
+                std::vector<float> ms;
+                for (int rep = 0; rep < 9; ++rep) {
+                    cudaMemsetAsync(fl, rep, 512u << 20, s);
+                    cudaEventRecord(t0, s);
+                    k::q80_screen_topk(h.screen, h.w, xq40, n_in, h.rows, tc, KK, tscratch, o40, STRIDE, s);
+                    cudaEventRecord(t1, s);
+                    ck(cudaEventSynchronize(t1), "time");
+                    float m = 0;
+                    cudaEventElapsedTime(&m, t0, t1);
+                    ms.push_back(m);
+                }
+                std::sort(ms.begin(), ms.end());
+                std::printf("topk %d columns, cold: %.1f us (median of 9)\n", tc, ms[4] * 1000.0f);
             }
-            std::sort(ms.begin(), ms.end());
-            std::printf("topk %d columns, cold: %.1f us (median of 9)\n", TMAX, ms[4] * 1000.0f);
+            cudaEventDestroy(t0);
+            cudaEventDestroy(t1);
             cudaFree(fl);
         }
-        // More tied rows than the radix cutoff. Every column must return the lowest IDs in order.
+        // More tied rows than the radix cutoff (k=1, k=KK, k=128) and k=N on a small 64-row head.
         ck(cudaMemsetAsync(xq40, 0, TMAX * xbytes, s), "zero columns");
         k::q80_screen_topk(h.screen, h.w, xq40, n_in, h.rows, TMAX, KK, tscratch, o40, STRIDE, s);
         ck(cudaStreamSynchronize(s), "tied topk");
@@ -341,7 +361,40 @@ int main(int argc, char** argv) {
                 std::memcpy(&id, &got[c * STRIDE + 2 + 2 * j], sizeof(id));
                 tied_bad += id != j || got[c * STRIDE + 3 + 2 * j] != 0.f;
             }
-        std::printf("topk tied rows: %d wrong IDs or scores\n", tied_bad);
+        // k = 1 on tied rows
+        k::q80_screen_topk(h.screen, h.w, xq40, n_in, h.rows, 8, 1, tscratch, o40, STRIDE, s);
+        ck(cudaStreamSynchronize(s), "tied topk k=1");
+        ck(cudaMemcpy(got.data(), o40, (size_t) 8 * STRIDE * 4, cudaMemcpyDeviceToHost), "tied k=1");
+        for (int c = 0; c < 8; ++c) {
+            int id;
+            std::memcpy(&id, &got[c * STRIDE + 2], sizeof(id));
+            tied_bad += id != 0 || got[c * STRIDE + 3] != 0.f;
+        }
+        // k = N on a small 64-row head (all rows tied at 0.0)
+        {
+            constexpr int kSmallN = 64, kSmallStride = 2 + 2 * kSmallN;
+            Head sm = make_head(kSmallN, rng, s);
+            void* sm_scr = nullptr;
+            float* sm_out = nullptr;
+            ck(cudaMalloc(&sm_scr, k::q80_screen_topk_scratch_bytes(kSmallN, 8)), "sm_scr");
+            ck(cudaMalloc(&sm_out, (size_t) 8 * kSmallStride * 4), "sm_out");
+            k::q80_screen_topk(sm.screen, sm.w, xq40, n_in, kSmallN, 8, kSmallN, sm_scr, sm_out, kSmallStride, s);
+            ck(cudaStreamSynchronize(s), "small k=N");
+            std::vector<float> sm_h((size_t) 8 * kSmallStride);
+            ck(cudaMemcpy(sm_h.data(), sm_out, sm_h.size() * 4, cudaMemcpyDeviceToHost), "sm_h");
+            for (int c = 0; c < 8; ++c)
+                for (int j = 0; j < kSmallN; ++j) {
+                    int id;
+                    std::memcpy(&id, &sm_h[(size_t) c * kSmallStride + 2 + 2 * j], sizeof(id));
+                    // 2 tiles x kTopPer=8 = 16 candidates survive tile screening; slots >= 16 are -1
+                    const int expect_id = j < 16 ? (j < 8 ? j : 32 + (j - 8)) : -1;
+                    tied_bad += id != expect_id;
+                }
+            cudaFree(sm_scr);
+            cudaFree(sm_out);
+            free_head(sm);
+        }
+        std::printf("topk tied rows (k=1, k=%d, k=N): %d wrong IDs or scores\n", KK, tied_bad);
         if (tied_bad) fail = 1;
         cudaFree(x40); cudaFree(xq40); cudaFree(tscratch); cudaFree(o40); cudaFree(o1);
     }

@@ -41,7 +41,7 @@ __global__ void mx_screen_pack_kernel(const uint8_t* __restrict__ head, int64_t 
 
 template <int N_IN, bool MAPPED>
 __global__ void __launch_bounds__(128) mx_screen_score_kernel(const uint4* __restrict__ wq, const uint32_t* __restrict__ sc,
-                                                              const px::X81* __restrict__ x, int n_rows,
+                                                              const px::X81* x, int n_rows,
                                                               const int32_t* __restrict__ map, float2* __restrict__ cand,
                                                               float2* __restrict__ part) {
     __shared__ px::ScoreShared<N_IN> sh;
