@@ -113,6 +113,7 @@ Result Engine::ensure_slot_backed(int b, int64_t end_pos) {
         if (have >= 0 && have < end_pos) { short_cells = true; break; }
     }
     if (!short_cells) return {};
+    if (std::string le; !vis_loan_return(le)) return {Status::Error, le};
     for (const PfPart& p : pf_parts)
         if (!p.lent.empty())
             return {Status::Error, "elastic KV: slot " + std::to_string(b) + " backing is shorter than write span " +

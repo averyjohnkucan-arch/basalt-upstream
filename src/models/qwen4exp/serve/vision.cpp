@@ -16,6 +16,7 @@
 #include "basalt/platform/clock.hpp"
 #include "image_refusal.hpp"
 #include "session.hpp"
+#include "tail_lease.hpp"
 
 #include <cmath>
 #include <cstring>
@@ -377,10 +378,45 @@ bool Engine::vis_attach(int64_t tokens, std::string& e) {
     apply_pending(true);
     if (!xq_drain()) { e = "an adaptive swap failed"; return false; }
     if (cudaDeviceSynchronize() != cudaSuccess) { e = std::string("device: ") + cudaGetErrorString(cudaGetLastError()); return false; }
-    if (!prompt_loan_return(e) || !vis_loan_return(e)) return false;
+    if (!o.reproducible && vis_own_buf == nullptr) {
+        const size_t minimum = vis_enc.arena_bytes((int) tokens);
+        const size_t resident = vis_enc.resident_arena_bytes((int) tokens);
+        const size_t spare = ((size_t) std::max<int64_t>(0, o.vram_reserve_mib) << 20) +
+                             (size_t) std::max<int64_t>(0, pool_headroom()) + kTensorVisionSpare;
+        size_t free_b = 0, total_b = 0;
+        const cudaError_t mem = basalt::core::gpu_mem_info(&free_b, &total_b);
+        if (mem != cudaSuccess) (void) cudaGetLastError();
+        if (mem == cudaSuccess && vision_free_vram_fits(free_b, spare, minimum)) {
+            size_t bytes = vision_free_vram_fits(free_b, spare, resident) ? resident : minimum;
+            void* buf = nullptr;
+            cudaError_t allocated = cudaMalloc(&buf, bytes);
+            if (allocated == cudaErrorMemoryAllocation && bytes != minimum) {
+                (void) cudaGetLastError();
+                bytes = minimum;
+                allocated = cudaMalloc(&buf, bytes);
+            }
+            if (allocated == cudaSuccess) {
+                if (!vis_loan_return(e)) { cudaFree(buf); return false; }
+                std::string eerr;
+                if (vis_enc.attach(buf, bytes, (int) tokens, eerr)) {
+                    vis_own_buf = buf;
+                    vis_own_bytes = bytes;
+                    vis_attached_tokens = tokens;
+                    return true;
+                }
+                cudaFree(buf);
+            } else {
+                (void) cudaGetLastError();
+            }
+        }
+    }
+    if (!prompt_loan_return(e)) return false;
     PfPart& p = pf_parts[0];
     for (const PfPart& q : pf_parts)
-        if (!q.lent.empty()) { e = "a prompt's loan is still out (transient; its read returns it)"; return false; }
+        if ((&q != &p && !q.lent.empty()) || basalt::program::prompt_loan_out(q.lent.size(), q.lent_chunk)) {
+            e = "a prompt's loan is still out (transient; its read returns it)";
+            return false;
+        }
     const uint64_t need = vis_enc.arena_bytes(tokens);
     // The room: prefer the main card's cache tail down to the first slot whose expert has no RAM copy (or the prompt
     // path's loan), and fall back to the mapped experts file when the live cache holds the encode. A layer split keeps
@@ -439,6 +475,20 @@ bool Engine::vis_attach(int64_t tokens, std::string& e) {
         return false;
     }
     const int32_t first = (int32_t) (p.cache->slots() - k);
+    if (!p.lent.empty()) {
+        serve_loans::LoanSplit split = serve_loans::split_loan(p.lent, first);
+        if (!split.back.empty()) {
+            std::string why;
+            if (!basalt::program::return_loan(split.back, host_res, [&] {
+                    return p.cache->refill_queued(*srcp, split.back, why) &&
+                           p.cache->sync_queued(why, /*drain_on_failure=*/true);
+                })) {
+                e = "image encoder: refilling the expert cache failed: " + why;
+                return false;
+            }
+        }
+        p.lent = std::move(split.again);
+    }
     p.lent_chunk = 0;   // the encoder's loan: a read that lent nothing may have left its chunk here
     for (int64_t l = p.lb; l < p.le; ++l)
         for (int64_t ex = 0; ex < g.n_expert; ++ex) {
@@ -459,6 +509,26 @@ bool Engine::vis_attach(int64_t tokens, std::string& e) {
     return true;
 }
 
+bool Engine::vis_evict_free_vram() {
+    if (tp.active) {
+        if (vis_tp_buf == nullptr) return false;
+        const basalt::core::OnDevice on_vis(tp.dev);
+        if (vis_attached_tokens > 0) vis_enc.detach();
+        cudaFree(vis_tp_buf);
+        vis_tp_buf = nullptr;
+        vis_attached_tokens = 0;
+        return true;
+    }
+    if (vis_own_buf == nullptr) return false;
+    const basalt::core::OnDevice on_main(0);
+    if (vis_attached_tokens > 0) vis_enc.detach();
+    cudaFree(vis_own_buf);
+    vis_own_buf = nullptr;
+    vis_own_bytes = 0;
+    vis_attached_tokens = 0;
+    return true;
+}
+
 // the encoder leaves the lent slots and their experts go back. A refill that fails leaves the slots lent and their experts
 // off the card: what next needs every loan home (an image, a KV move, VRAM) tries it again, and a prompt read may take
 // the slots over.
@@ -473,6 +543,11 @@ void Engine::vis_detach() {
         vis_attached_tokens = 0;
         return;
     }
+    if (vis_evict_free_vram()) {
+        std::string e;
+        if (!vis_loan_return(e)) basalt::log::error("basalt serve", "%s", e.c_str());
+        return;
+    }
     if (pf_parts.empty()) return;
     const basalt::core::OnDevice on_main(0);
     PfPart& p = pf_parts[0];
@@ -485,12 +560,49 @@ void Engine::vis_detach() {
     if (!vis_loan_return(e)) basalt::log::error("basalt serve", "%s", e.c_str());
 }
 
+void Engine::vis_finish_command() {
+    if (tp.active) {
+        if (vis_tp_buf == nullptr) return;
+        const basalt::core::OnDevice on_vis(tp.dev);
+        size_t free_b = 0, total_b = 0;
+        const cudaError_t mem = basalt::core::gpu_mem_info(&free_b, &total_b);
+        if (mem != cudaSuccess) (void) cudaGetLastError();
+        if (mem == cudaSuccess && vision_lazy_keep_ok(free_b, kTensorVisionSpare)) return;
+        vis_detach();
+        return;
+    }
+    if (vis_own_buf != nullptr) {
+        const basalt::core::OnDevice on_main(0);
+        const size_t spare = ((size_t) std::max<int64_t>(0, o.vram_reserve_mib) << 20) +
+                             (size_t) std::max<int64_t>(0, pool_headroom()) + kTensorVisionSpare;
+        size_t free_b = 0, total_b = 0;
+        const cudaError_t mem = basalt::core::gpu_mem_info(&free_b, &total_b);
+        if (mem != cudaSuccess) (void) cudaGetLastError();
+        if (mem == cudaSuccess && vision_lazy_keep_ok(free_b, spare)) return;
+        vis_detach();
+        return;
+    }
+    if (pf_parts.empty()) return;
+    const basalt::core::OnDevice on_main(0);
+    PfPart& p = pf_parts[0];
+    if (vis_attached_tokens > 0) vis_enc.detach();
+    vis_attached_tokens = 0;
+    if (basalt::program::prompt_loan_out(p.lent.size(), p.lent_chunk)) return;
+    p.first_now = -1;
+    // Defer refilling cache-tail slots when the prompt path borrows from this cache: PromptRead::lend reuses
+    // overlapping slots via split_loan, and decode/KV/VRAM drains return them via vis_loan_return.
+    if (vision_defer_cache_return(p.first, p.lent.size(), p.lent_chunk)) return;
+    std::string e;
+    if (!vis_loan_return(e)) basalt::log::error("basalt serve", "%s", e.c_str());
+}
+
 // the slots an encode left lent get their experts back from RAM or the mapped file, in the same slots, then the table
 // goes up again. True when nothing is owed; a prompt read's loan is left alone.
 bool Engine::vis_loan_return(std::string& e) {
     if (tp.active || pf_parts.empty()) return true;
     PfPart& p = pf_parts[0];
-    if (!basalt::program::image_loan_owed(vis_attached_tokens > 0, p.lent.size(), p.lent_chunk)) return true;
+    if (!basalt::program::image_loan_owed(vis_attached_tokens > 0 && vis_own_buf == nullptr, p.lent.size(), p.lent_chunk))
+        return true;
     // the refill targets the main card's cache: its own device must be current while the copies are queued
     const basalt::core::OnDevice on_main(0);
     std::string why;
@@ -823,7 +935,7 @@ void Session::images_begin(const std::vector<ImageKvHold>& holds) {
 void Session::images_done() {
     e_.aux_vis_command = false;
     e_.aux_vis_detach();
-    e_.vis_detach();
+    e_.vis_finish_command();
     e_.vis_kv_holds.clear();
 }
 

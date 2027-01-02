@@ -194,8 +194,10 @@ std::optional<uint64_t> Engine::own_chunk_shortfall(int64_t chunk, int64_t token
         (void) cudaGetLastError();
         return std::nullopt;
     }
-    // the held region goes back before a bigger one is taken (lend), so its bytes count as free
-    const uint64_t free_now = (uint64_t) free_b + (p.own != nullptr ? p.own_bytes : 0);
+    // the held region goes back before a bigger one is taken (lend), so its bytes count as free;
+    // a lazily resident free-VRAM vision arena is also evicted before lending cache slots
+    const uint64_t free_now = (uint64_t) free_b + (p.own != nullptr ? p.own_bytes : 0) +
+                              (vis_own_buf != nullptr ? vis_own_bytes : 0);
     const uint64_t floor = ((uint64_t) std::max<int64_t>(0, o.vram_reserve_mib) << 20) +
                            own_headroom(o.batch, tokens, chunk);
     return own_buffers_fit(free_now, floor, need) ? 0 : floor + need - std::min<uint64_t>(free_now, floor + need);
@@ -306,6 +308,14 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
                 if (room) {
                     kept = cudaMalloc(&ptr, (size_t) need) == cudaSuccess;
                     if (!kept) (void) cudaGetLastError();   // a refused malloc: this code's own error
+                }
+                if (!kept && rt_.vis_own_buf != nullptr && rt_.vis_evict_free_vram()) {
+                    mem_read = basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess;
+                    if (!mem_read) (void) cudaGetLastError();
+                    if (mem_read && own_buffers_fit((uint64_t) free_b, own_floor, need)) {
+                        kept = cudaMalloc(&ptr, (size_t) need) == cudaSuccess;
+                        if (!kept) (void) cudaGetLastError();
+                    }
                 }
                 if (kept) {
                     p.own = ptr;

@@ -388,6 +388,8 @@ private:
     void size_vision();   ///< snapshot the room for image encodes after startup allocations
     bool vis_attach(int64_t tokens, std::string& e);
     void vis_detach();
+    void vis_finish_command();
+    bool vis_evict_free_vram();
     bool vis_loan_return(std::string& e);
     bool aux_vis_attach(int64_t tokens, std::string& e);
     void aux_vis_detach();
@@ -396,7 +398,9 @@ private:
     int64_t vis_attached_tokens = 0;
     int vis_max_tokens = 0;   ///< tensor mode: the merged tokens an image is scaled down to (0: the model's own limit)
     int vis_cache_limit = 0;  ///< outside tensor mode: refit only canvases that exceed the entire main cache
-    void* vis_tp_buf = nullptr;   // TP=2 dynamic vision: on-demand arena on tp.dev, freed on vis_detach()
+    void* vis_tp_buf = nullptr;   // TP=2 dynamic vision: lazily resident arena on tp.dev, evicted on pressure or vis_detach()
+    void* vis_own_buf = nullptr;  // non-TP free-VRAM vision: lazily resident arena on CUDA0, evicted on pressure or vis_detach()
+    size_t vis_own_bytes = 0;
     void* aux_vis_buf = nullptr;  // CUDA0's paired encoder arena, retained only across one ENC command
     size_t aux_vis_bytes = 0;
     int64_t aux_vis_attached_tokens = 0;

@@ -79,7 +79,8 @@ bool Engine::sleep_cache(bool down, int64_t& slots_now, std::string& verr) {
     // may still read the copy, and an error a card holds fails the SLEEP here instead of the WAKE after it.  WAKE
     // registers the copy again while all caches refill from the ranges already back.  A tier or a registration
     // that cannot come back fails WAKE: the server then starts the engine again.
-    if (!finish_loan_return(true, verr)) return false;
+    vis_evict_free_vram();
+    if (!finish_loan_return(true, verr) || !vis_loan_return(verr)) return false;
     std::string reply, uerr;
     const auto tp = Clock::now();
     const bool repin = !down && src.complement_unpinned();
@@ -189,6 +190,8 @@ Engine::~Engine() {
     }
     if (loan_return_.worker.joinable()) loan_return_.worker.join();
     ba_join();
+    aux_vis_detach();
+    vis_detach();
     {
         const basalt::core::OnDevice on0(0);
         if (adapt_stream != nullptr) (void) cudaStreamSynchronize(adapt_stream);
