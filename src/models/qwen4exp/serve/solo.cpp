@@ -104,6 +104,18 @@ void Engine::warm_dflash2_commit() {
     if (!df_rings(0, e) || !dflash2.commit(1, 0, 0, 1, 0, nullptr, e)) {
         df_early_off = true;   // the warm failed: leave the taps hook unset, so commits take the post-window
         basalt::log::warn("basalt serve", "the block drafter's commit warm skipped: %s", e.c_str());
+        return;
+    }
+    if (!multi_gpu && !bslot_ss.empty() && dflash2.tap_rows(0) >= 1) {
+        const int s0 = 0, r0 = 0, n0 = 1;
+        const int64_t p0 = 0;
+        const basalt::core::OnDevice on_df(0);
+        if (!dflash2.commit_window(&s0, &r0, &n0, &p0, 1, ver.stream(), e) ||
+            cudaStreamSynchronize(ver.stream()) != cudaSuccess) {
+            df_early_off = true;
+            basalt::log::warn("basalt serve", "the block drafter's batch commit warm skipped: %s",
+                              e.empty() ? cudaGetErrorString(cudaGetLastError()) : e.c_str());
+        }
     }
 }
 

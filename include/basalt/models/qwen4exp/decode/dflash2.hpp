@@ -189,6 +189,12 @@ public:
     /// same as `commit` slot by slot), then each slot's rows into its rings.
     bool commit_window(const int* sess, const int* row0, const int* n, const int64_t* pos, int count, cudaStream_t s,
                        std::string& err, const uint16_t* taps_override = nullptr);
+    /// commit_window on the drafter's early stream once `after` has fired (a batch window's taps), and work queued on `s`
+    /// from now on waits for it. Each segment's rejected suffix must fit inside the ring headroom (n[i] <= config().block).
+    bool commit_window_after(cudaEvent_t after, const int* sess, const int* row0, const int* n, const int64_t* pos,
+                             int count, cudaStream_t s, std::string& err);
+    /// True when the early side stream/event exist and no prior batch draft scratch is still in flight on lane 0.
+    bool early_commit_ready() const { return early_ != nullptr && early_done_ != nullptr && !scratch_in_flight_; }
     /// A block from `anchor` at `pos` for session `sess`: its drafts land in pinned memory, read by `take` once `s` has run.
     /// When `draw` is non-null with temperature > 0, draws drafts from softmax(score / draw->temperature) and writes the
     /// exact top-k proposal distribution and tokens into the dedicated solo bank.

@@ -237,11 +237,17 @@ bool Engine::slot_windows_s0(Session* const* ss, const basalt::model::DecodeRequ
     if (!commit_settle(e)) return false;
     w.chain = c & 1;
     Chain& ch = chain(c);
+    ch.df_early = false;
+    ch.df_early_err.clear();
     int* const slots = w.slots;
     int* const lens = w.lens;
     int64_t* const pos = w.pos;
     int32_t* const tok = w.tok;
+    int row0[MR] = {};
     int R = 0, pen_h = 0;
+    bool early_df_ok = df_on && !df_early_off && !multi_gpu && !pipe_batch_on && !w.piped && (c & 1) == 0 &&
+                       n <= basalt::kernels::kWindowSegsMax && dflash2.early_commit_ready() &&
+                       ch.v0->df_taps_event() != nullptr;
     for (int i = 0; i < n; ++i)
         if (!df_rings(ss[i]->b_, e)) return false;
     for (int i = 0; i < n; ++i) {
@@ -250,6 +256,7 @@ bool Engine::slot_windows_s0(Session* const* ss, const basalt::model::DecodeRequ
         Session& s = *ss[i];
         s.chain_ = c & 1;
         slots[i] = s.b_;
+        row0[i] = R;
         {   // the slot's draws: the request's sampling and its draw counter (greedy without one)
             basalt::kernels::SamplerParams sp = s.sampling(r);
             s.last_sp_ = sp;
@@ -283,6 +290,7 @@ bool Engine::slot_windows_s0(Session* const* ss, const basalt::model::DecodeRequ
         s.pos0_ = r.pos;
         s.own_ = r.drawn_drafts;
         s.reading_win_ = r.sampling == nullptr;
+        if (s.reading_win_ || (early_df_ok && r.n_tokens > dflash2.config().block)) early_df_ok = false;
         if (df_on && s.reading_win_) dflash2.note_prompt(r.tokens, r.n_tokens);   // folded prompt read: rare words for the draft list
         std::copy(r.tokens, r.tokens + r.n_tokens, tok + R);
         R += r.n_tokens;
@@ -325,9 +333,33 @@ bool Engine::slot_windows_s0(Session* const* ss, const basalt::model::DecodeRequ
     w.n = n;
     w.R = R;
     w.w0 = Clock::now();
-    if (!ch.v0->run_slot_segs_one(slots, lens, n, tok, pos, win_pool_fn, w.chain != 0 ? (void*) &split_drive_b : win_pool_user, ch.out, e)) {
+    if (early_df_ok && R > 0 && R <= dflash2.tap_rows(0)) {
+        std::array<int, basalt::kernels::kWindowSegsMax> eslots{}, erow0{}, elens{};
+        std::array<int64_t, basalt::kernels::kWindowSegsMax> epos{};
+        for (int i = 0; i < n; ++i) {
+            eslots[(size_t) i] = slots[i];
+            erow0[(size_t) i] = row0[i];
+            elens[(size_t) i] = lens[i];
+            epos[(size_t) i] = pos[i];
+        }
+        ch.v0->set_taps_hook([this, &ch, eslots, erow0, elens, epos, n] {
+            const basalt::core::OnDevice on_df(0);
+            ch.df_early = dflash2.commit_window_after(ch.v0->df_taps_event(), eslots.data(), erow0.data(),
+                                                      elens.data(), epos.data(), n, ch.v0->stream(), ch.df_early_err);
+            if (!ch.df_early && ch.df_early_err.empty())
+                ch.df_early_err = "dflash2: the early batch commit failed";
+        });
+    }
+    const bool ran = ch.v0->run_slot_segs_one(slots, lens, n, tok, pos, win_pool_fn,
+                                              w.chain != 0 ? (void*) &split_drive_b : win_pool_user, ch.out, e);
+    ch.v0->set_taps_hook(nullptr);
+    if (!ran) {
         if ((!w.piped || !ch.v0->zero_doorbell()) && drive.d.failed && drive.d.fail) e = drive.d.fail;
         if (!w.piped && drive.d.failed) ch.v0->fold_revoke_window();   // the verifier confirmed a window whose pool failed
+        return false;
+    }
+    if (!ch.df_early_err.empty()) {
+        e = ch.df_early_err;
         return false;
     }
     return true;

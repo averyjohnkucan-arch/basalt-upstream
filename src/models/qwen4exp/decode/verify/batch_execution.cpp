@@ -223,6 +223,7 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
             const size_t n = ple_defer_n_;
             ple_defer_n_ = 0;
             if (!ss_->ple.table->gather_batch(ple_defer_keys_.data(), n, h_ple_, err)) {
+                taps_hook_ = nullptr;
                 ar_handoff();
                 tp_peer_->ar_handoff();
                 (void) cudaStreamSynchronize(cs_);
@@ -234,6 +235,7 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
         ar_handoff();
         tp_peer_->ar_handoff();
         if (!sample_rows(R, err, false)) {
+            taps_hook_ = nullptr;
             // both ranks' windows are launched and running: drain them before reporting the failure, as the
             // ple_defer failure above does, so the next window does not launch beside a finished-but-unwaited one
             (void) cudaStreamSynchronize(cs_);
@@ -243,7 +245,7 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
         if (taps_hook_) {
             const std::function<void()> f = std::move(taps_hook_);
             taps_hook_ = nullptr;
-            f();
+            if (df_taps_event() != nullptr) f();
         }
         progress_at("verify batch (tp2): waiting for GPUs to finish the window", R);
         const cudaError_t se0 = cudaStreamSynchronize(cs_);
@@ -375,6 +377,11 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
     const bool tail_sample = le_ >= g.n_layers;
     std::string head_err;   // even a failed head must wait for the window and its peers before the fold ends
     const bool head_ok = !tail_sample || sample_rows(R, head_err, false);
+    if (taps_hook_) {
+        const std::function<void()> f = std::move(taps_hook_);
+        taps_hook_ = nullptr;
+        if (head_ok && df_taps_event() != nullptr) f();
+    }
     progress_at("verify batch: waiting for the GPU to finish the window", R);
     const cudaError_t se = cudaStreamSynchronize(cs_);
     ms_stage_run += ms_since(run0);

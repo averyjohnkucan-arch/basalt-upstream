@@ -83,7 +83,7 @@ bool Verifier::WindowRecorder::head() {
             }
         }
         if (tap >= 0 && !tap_read) copy_2d_f32_to_bf16(v_.df_taps_ + tap * N, v_.df_ld_, v_.head_mixed_, N, T, cs);
-        if (tap >= 0 && v_.df_taps_event() != nullptr && !v_.batch_rec_ && cs == v_.cs_)
+        if (tap >= 0 && v_.df_taps_event() != nullptr && cs == v_.cs_)
             cudaEventRecordWithFlags(v_.df_taps_ev_, cs, cudaEventRecordExternal);
         // the head merge at the sampler's keep level (rank 1 sends its picks, or all its logits)
         const bool tp_topk_on = T <= kQwenHeadKeepMaxT && v_.head_keep_d_ != nullptr;

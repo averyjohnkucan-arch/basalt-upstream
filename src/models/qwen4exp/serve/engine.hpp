@@ -460,6 +460,8 @@ private:
         uint64_t ticket{};   ///< the GDN fold's ticket of the last window (Verifier::fold_ticket)
         bool commit_open{};
         bool unkept{};   ///< a staged window of this chain is not kept yet (decode_kept): its verifiers and picks are still read
+        bool df_early{};   ///< the block drafter committed the last batch window's rows from its taps (commit_window_after)
+        std::string df_early_err{};
     };
     Chain chains_[2]{};
     Chain& chain(int c) { return chains_[c & 1]; }

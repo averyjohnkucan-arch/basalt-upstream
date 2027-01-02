@@ -370,16 +370,16 @@ public:
     /// overlap, such as the drafter's chain.
     void set_wait_event(cudaEvent_t e) { wait_ev_ = e; }
     void set_dflash2_taps(uint16_t* taps, int64_t ld, std::vector<int> layers, bool hc_mean = false);
-    /// A solo window's graph records this once its layers (so its taps) are done (a one-card chain of one stage,
+    /// A solo or batch window's graph records this once its tapped layers are done (a one-card chain of one stage,
     /// zero-doorbell or device-planned tail with at most one peer), else null: the block drafter's commit of the
     /// window's rows may start there, beside the window's head.
     cudaEvent_t df_taps_event() const {
         return lb_ == 0 && next_ == nullptr && (!tail_on() || (xpeers_.empty() && tp_sync_ == nullptr))
             ? df_taps_ev_ : nullptr;
     }
-    /// `f` runs on the calling thread of the next solo `run` (right after launch for a zero-doorbell window, or once
-    /// every ring is served for a doorbell window), when that graph records the taps event: a window that leaves a
-    /// recording graph drops it, and nothing ran early.
+    /// `f` runs on the calling thread of the next solo `run` or batch `run_slot_segs_one` (right after launch for a
+    /// zero-doorbell solo window, or once the rings and head sampling are queued for a doorbell or batch window), when
+    /// that graph records the taps event: a window that leaves a recording graph drops it, and nothing ran early.
     void set_taps_hook(std::function<void()> f) { taps_hook_ = std::move(f); }
     /// The DMTP drafter's taps: the same rows for its target layers, in place of the dflash2 drafter's.
     void set_dmtp_taps(uint16_t* taps, int64_t ld, std::vector<int> layers) { set_dflash2_taps(taps, ld, std::move(layers)); }

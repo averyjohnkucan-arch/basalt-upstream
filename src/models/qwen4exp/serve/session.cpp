@@ -324,7 +324,8 @@ Result Session::decode_kept(basalt::model::ModelSession* const* sessions, const 
                 basalt::log::raw("LH %d %lld %016llx\n", s.b_, (long long) (s.pos0_ + e), (unsigned long long) rt.row_hash(kc, s.r0_ + e));
     }
     std::string err;
-    if (rt.df_on) {   // the block drafter's context takes every window's kept rows, all slots in one pass
+    const bool df_early = std::exchange(ch.df_early, false);
+    if (rt.df_on && !df_early) {   // the block drafter's context takes every window's kept rows, all slots in one pass
         int sb[basalt::kernels::kVerifyMaxT], r0[basalt::kernels::kVerifyMaxT], nn[basalt::kernels::kVerifyMaxT];
         int64_t p0[basalt::kernels::kVerifyMaxT];
         for (int i = 0; i < n; ++i) {

@@ -185,6 +185,25 @@ bool Dflash2Drafter::commit_after(cudaEvent_t after, int sess, int n, int64_t po
     return true;
 }
 
+bool Dflash2Drafter::commit_window_after(cudaEvent_t after, const int* sess, const int* row0, const int* n,
+                                         const int64_t* pos, int count, cudaStream_t s, std::string& err) {
+    if (count <= 0) return true;
+    if (after == nullptr || early_ == nullptr || early_done_ == nullptr) {
+        err = "dflash2: an early batch commit has no stream or event";
+        return false;
+    }
+    if (cudaStreamWaitEvent(early_, after, 0) != cudaSuccess) {
+        err = "dflash2: an early batch commit could not wait";
+        return false;
+    }
+    if (!commit_window(sess, row0, n, pos, count, early_, err)) return false;
+    if (cudaEventRecord(early_done_, early_) != cudaSuccess || cudaStreamWaitEvent(s, early_done_, 0) != cudaSuccess) {
+        err = "dflash2: an early batch commit could not be joined";
+        return false;
+    }
+    return true;
+}
+
 bool Dflash2Drafter::commit_window(const int* sess, const int* row0, const int* n, const int64_t* pos, int count,
                                    cudaStream_t s, std::string& err, const uint16_t* taps_override) {
     int T = 0;
