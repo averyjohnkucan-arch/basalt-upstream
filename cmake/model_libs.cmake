@@ -613,6 +613,7 @@ add_library(model_glm5next STATIC src/models/glm5next/adapter.cpp src/models/glm
                                   src/models/glm5next/forward_mlp.cpp
                                   src/models/glm5next/forward_proj.cpp
                                   src/models/glm5next/kernels/kda.cu
+                                  src/models/glm5next/kernels/kda_anisowy.cu
                                   src/models/glm5next/kernels/kda_front.cu src/models/glm5next/kernels/kda_norm.cu
                                   src/models/glm5next/kernels/kpool.cu src/models/glm5next/kernels/idx_score.cu
                                   src/models/glm5next/kernels/idx_select.cu src/models/glm5next/kernels/mla_sparse.cu
@@ -627,6 +628,11 @@ if(BUILD_TESTING)
   target_include_directories(kda_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
   target_link_libraries(kda_parity PRIVATE model_glm5next ${_gpu_runtime_target})
   basalt_gpu_test(NAME kda_parity COMMAND kda_parity)
+  # midpoint-anchored Tensor-Core chunkwise WY KDA parity, extreme-decay stability, and microbench (GPU)
+  add_executable(kda_anisowy_test tests/models/glm5next/kda_anisowy_test.cu)
+  target_include_directories(kda_anisowy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
+  target_link_libraries(kda_anisowy_test PRIVATE model_glm5next ${_gpu_runtime_target})
+  basalt_gpu_test(NAME kda_anisowy_test COMMAND kda_anisowy_test)
   # the KDA front (conv+SiLU, L2 norm, decay, beta) against an operation-identical CPU oracle (GPU)
   add_executable(kda_front_parity tests/models/glm5next/kernels/kda_front_parity.cpp)
   target_include_directories(kda_front_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})

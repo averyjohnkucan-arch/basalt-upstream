@@ -8,6 +8,8 @@
 // model's is 128 too), and the head's row-owning threads are the first dv of it.
 #include "models/glm5next/kernels/kda.hpp"
 
+#include "basalt/core/diag.hpp"
+
 #include <cuda_runtime.h>
 
 #include <type_traits>
@@ -132,8 +134,8 @@ __global__ void __launch_bounds__(kScanRows<DK>) kda_scan_kernel(float* __restri
 
 }  // namespace
 
-bool kda_scan(float* state, const float* fronts, float* out, int rows, int n_heads, int dk, int dv,
-              cudaStream_t stream, float* first) {
+bool kda_scan_sequential(float* state, const float* fronts, float* out, int rows, int n_heads, int dk, int dv,
+                         cudaStream_t stream, float* first) {
     if (rows <= 0 || n_heads <= 0 || dv != dk) return false;
     const auto go = [&](auto tag) {
         constexpr int DK = decltype(tag)::value, RB = kScanRows<DK>;
@@ -147,6 +149,18 @@ bool kda_scan(float* state, const float* fronts, float* out, int rows, int n_hea
         case 128: return go(std::integral_constant<int, 128>{});
         default: return false;
     }
+}
+
+bool kda_scan(float* state, const float* fronts, float* out, int rows, int n_heads, int dk, int dv,
+              cudaStream_t stream, float* first) {
+    if (rows <= 0 || n_heads <= 0 || dv != dk) return false;
+    constexpr int kAnisoWyChunkMin = 32;
+    if (rows >= kAnisoWyChunkMin && first == nullptr && dk == 128 &&
+        basalt::core::exp_flag("anisowy_kda", 1) != 0.0 &&
+        kda_scan_anisowy(state, fronts, out, rows, n_heads, dk, dv, stream)) {
+        return true;
+    }
+    return kda_scan_sequential(state, fronts, out, rows, n_heads, dk, dv, stream, first);
 }
 
 void kda_step(const float* state, const float* q, const float* k, const float* v, const float* g, const float* beta,
