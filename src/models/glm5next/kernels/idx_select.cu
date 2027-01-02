@@ -9,6 +9,8 @@
 // how the block got there.
 #include "models/glm5next/kernels/idx_select.hpp"
 
+#include "basalt/kernels/pdl.hpp"
+
 #include <cuda_runtime.h>
 
 #include <cstdint>
@@ -47,7 +49,7 @@ __device__ int block_scan(int flag, int& total, int* wsum) {
     return base + rank;
 }
 
-__device__ void topk_block(const float* __restrict__ s, int n, int K, int32_t* __restrict__ out) {
+__device__ void topk_block(const float* s, int n, int K, int32_t* __restrict__ out) {
     __shared__ int ids[kIdxTopkMax];
     __shared__ uint32_t hist[256];
     __shared__ int wsum[32];
@@ -146,8 +148,10 @@ __device__ void topk_block(const float* __restrict__ s, int n, int K, int32_t* _
     for (int i = threadIdx.x; i < K; i += blockDim.x) out[i] = i < cnt ? ids[i] : -1;
 }
 
-__global__ void __launch_bounds__(kThreads) idx_select_kernel(const float* __restrict__ scores, int n_pool, int K,
+__global__ void __launch_bounds__(kThreads) idx_select_kernel(const float* scores, int n_pool, int K,
                                                               int32_t* __restrict__ ids, int32_t* __restrict__ out_n) {
+    basalt::kernels::pdl_wait();
+    basalt::kernels::pdl_launch_dependents();
     const int t = blockIdx.x;
     topk_block(scores + (size_t) t * n_pool, n_pool, K, ids + (size_t) t * K);
     if (threadIdx.x == 0) {
@@ -162,7 +166,8 @@ __global__ void __launch_bounds__(kThreads) idx_select_kernel(const float* __res
 void idx_select(const float* scores, int32_t* ids, int32_t* out_n, int n_tokens, int n_pool, int K,
                 cudaStream_t stream) {
     if (n_tokens <= 0 || n_pool <= 0 || K <= 0 || K > kIdxTopkMax) return;
-    idx_select_kernel<<<n_tokens, kThreads, 0, stream>>>(scores, n_pool, K, ids, out_n);
+    basalt::kernels::launch_pdl(idx_select_kernel, dim3((unsigned) n_tokens), dim3((unsigned) kThreads), 0, stream,
+                                scores, n_pool, K, ids, out_n);
 }
 
 }  // namespace basalt::models::glm5next

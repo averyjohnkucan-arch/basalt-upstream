@@ -11,6 +11,7 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/mhc.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/row_norm.hpp"
 #include "basalt/kernels/router.hpp"
 #include "basalt/platform/file.hpp"  // pread_all, for one embedding row
@@ -114,15 +115,21 @@ bool GlmForward::mlp(int layer, const float* normed, int T, std::string& err) {
     // The tier takes its ids on the host and its CPU pool reads the activation there, so the router's ids and weights
     // and this window's rows come across once per layer. What each side writes stays where it was written: the pool's
     // rows in the pinned block, the card's in `ex_rows_`, and one kernel per block sums the two.
-    // Both into pinned rows on the stream, and one wait for the two: the weights stay on the card, where the sum reads
-    // them, and every row of the sum is written by its block, so nothing is cleared first.
+    // Copy ids + activations to pinned host memory, record `ids_ev_`, then enqueue the shared expert BEFORE waiting on
+    // `ids_ev_` so the GPU runs `shared_rows` while the host wakes up, runs tier->lookup, and starts CPU/PCIe misses.
     if (!pin_rows(T, err) ||
         !ck(cudaMemcpyAsync(h_ids_, s->rids, (size_t) T * K * sizeof(int32_t), cudaMemcpyDeviceToHost,
                             session_.stream()), "expert ids", err) ||
         !ck(cudaMemcpyAsync(h_x_, normed, (size_t) T * E * sizeof(float), cudaMemcpyDeviceToHost, session_.stream()),
             "expert activation", err) ||
-        !ck(core::window_sync::host_sync(session_.stream()), "expert ids", err))
+        !ck(cudaEventRecord(ids_ev_, session_.stream()), "expert ids event", err))
         return false;
+    {
+        const kernels::PdlScope pdl_sh(T <= kExpertRows, true);
+        if (!shared_rows(layer, normed, T, clamp_shexp, err)) return false;
+    }
+    if (!ck(core::window_sync::host_sync(ids_ev_), "expert ids", err)) return false;
+    const kernels::PdlScope pdl_routed(T <= kExpertRows, true);
     // The second card that holds this layer's experts, if the tier was dealt one. It computes its experts' rows with the
     // same grouped kernels the card's own experts use, reading this block's activations from the model's pinned block,
     // and scatters the rows into the same pinned rows the CPU pool writes into: neither card here can read the other's
@@ -231,13 +238,13 @@ bool GlmForward::mlp(int layer, const float* normed, int T, std::string& err) {
             fetched.start[ngf] = nef;
             fetched.ng[0] = ngf;
             if (!tier->await_fetch(session_.stream(), err)) return false;   // the copies the fetch started, now landed
-            if (ngf) gpu_share(fetched, ngf, nef, plan_dev_[1]);
+            if (ngf) {
+                const kernels::PdlScope pdl_f(T <= kExpertRows, true);
+                gpu_share(fetched, ngf, nef, plan_dev_[1]);
+            }
         }
         // The experts the peer is fetching into its own scratch slots go behind their copies, on its card.
         if (peer && !peer->run_fetched(err)) return false;
-        // The shared expert goes out here, ahead of the sum's wait: the card multiplies it while the pool and the second
-        // card finish their rows, and it is added after the routed sum, as before.
-        if (t0 == 0 && !shared_rows(layer, normed, T, clamp_shexp, err)) return false;
         // The sum reads the pool's and the peer's rows too, so it goes out now, behind a word this thread raises once
         // those landed: the card starts it the moment the last row arrives, not when this thread gets back from
         // waiting for the writers. JoinWord raises the word on every way out of the block, so the stream never waits
@@ -250,8 +257,11 @@ bool GlmForward::mlp(int layer, const float* normed, int T, std::string& err) {
             jw.armed = true;
             kernels::wait_flag_ge((const uint32_t*) d_join_, jw.value, session_.stream());
         }
-        weighted_sum_block(rp, s->rweights + (size_t) t0 * K, nt, K, E, s->ffn_out + (size_t) t0 * E,
-                           session_.stream());
+        {
+            const kernels::PdlScope pdl_sum(T <= kExpertRows, cpu || reading || peer);
+            weighted_sum_block(rp, s->rweights + (size_t) t0 * K, nt, K, E, s->ffn_out + (size_t) t0 * E,
+                               session_.stream());
+        }
         // The pool's rows have landed by the time the sum runs, and a place still being read from the pack joins the
         // pool's share once its read does.
         if (cpu) tier->finish_cpu();

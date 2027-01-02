@@ -6,6 +6,8 @@
 // any of them is used, which is what keeps the mapped host rows off the critical path.
 #include "models/glm5next/kernels/expert_sum.hpp"
 
+#include "basalt/kernels/pdl.hpp"
+
 #include <cuda_runtime.h>
 
 #include <cstring>
@@ -13,8 +15,10 @@
 namespace basalt::models::glm5next {
 namespace {
 
-__global__ void k_weighted_sum_block(RowPtrs r, const float* __restrict__ w, int n_tokens, int K, int n,
+__global__ void k_weighted_sum_block(RowPtrs r, const float* w, int n_tokens, int K, int n,
                                      float* __restrict__ out) {
+    basalt::kernels::pdl_wait();
+    basalt::kernels::pdl_launch_dependents();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     const int t = blockIdx.y;
@@ -28,8 +32,10 @@ __global__ void k_weighted_sum_block(RowPtrs r, const float* __restrict__ w, int
     out[(size_t) t * n + i] = s;
 }
 
-__global__ void k_weighted_sum_map(const float* __restrict__ rows, const int32_t* __restrict__ map,
-                                   const float* __restrict__ w, int K, int n, float* __restrict__ out) {
+__global__ void k_weighted_sum_map(const float* rows, const int32_t* map,
+                                   const float* w, int K, int n, float* __restrict__ out) {
+    basalt::kernels::pdl_wait();
+    basalt::kernels::pdl_launch_dependents();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     const int t = blockIdx.y;
@@ -52,6 +58,8 @@ struct PutWords {
 };
 
 __global__ void k_put_words(const PutWords s, int* __restrict__ dst, int n) {
+    basalt::kernels::pdl_wait();
+    basalt::kernels::pdl_launch_dependents();
     for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = s.w[i];
 }
 
@@ -59,21 +67,21 @@ __global__ void k_put_words(const PutWords s, int* __restrict__ dst, int n) {
 
 void weighted_sum_block(const RowPtrs& rows, const float* w, int n_tokens, int K, int n, float* out,
                         cudaStream_t stream) {
-    k_weighted_sum_block<<<dim3((unsigned) ((n + 255) / 256), (unsigned) n_tokens), 256, 0, stream>>>(
-        rows, w, n_tokens, K, n, out);
+    basalt::kernels::launch_pdl(k_weighted_sum_block, dim3((unsigned) ((n + 255) / 256), (unsigned) n_tokens),
+                                dim3(256u), 0, stream, rows, w, n_tokens, K, n, out);
 }
 
 void weighted_sum_map(const float* rows, const int32_t* map, const float* w, int n_tokens, int K, int n, float* out,
                       cudaStream_t stream) {
     if (n_tokens <= 0) return;
-    k_weighted_sum_map<<<dim3((unsigned) ((n + 255) / 256), (unsigned) n_tokens), 256, 0, stream>>>(rows, map, w, K, n,
-                                                                                                    out);
+    basalt::kernels::launch_pdl(k_weighted_sum_map, dim3((unsigned) ((n + 255) / 256), (unsigned) n_tokens),
+                                dim3(256u), 0, stream, rows, map, w, K, n, out);
 }
 
 void put_words(const void* src, void* dst, int n_words, cudaStream_t stream) {
     PutWords s;
     std::memcpy(s.w, src, (size_t) n_words * 4);
-    k_put_words<<<1, kPutThreads, 0, stream>>>(s, (int*) dst, n_words);
+    basalt::kernels::launch_pdl(k_put_words, dim3(1u), dim3((unsigned) kPutThreads), 0, stream, s, (int*) dst, n_words);
 }
 
 }  // namespace basalt::models::glm5next

@@ -194,7 +194,6 @@ private:
     int last_n_sel_ = 0;               ///< the cells the last indexer chose for this window's rows
     float* mtp_logits_ = nullptr;      ///< the drafter head's logits for one row, on the device
     std::vector<float> mtp_host_;      ///< ... and the host copy the pick is taken from
-    std::vector<int32_t> host_mtp_len_;
 
     GlmSession& session_;
     const GlmModel& model_;
@@ -216,14 +215,17 @@ private:
     float* big_val_ = nullptr;           ///< its fp32 rows; the next big weight uploads over them
     uint64_t big_values_ = 0;            ///< values big_val_ can hold
 
-    std::vector<int32_t> host_pos_;    ///< this window's positions and cache lengths, in the int32 the kernels read
-    std::vector<int32_t> host_len_;
-    /// The router's per-token expert choice, read back to drive the tier's lookup, and the window's activations, which
-    /// the CPU pool reads from the host: pinned, so both come back on the stream behind one wait.
+    /// Pinned host staging for per-window metadata (positions, cache lengths, tail cells) and routed expert
+    /// handoff (ids + activations), avoiding pageable H2D driver syncs.
+    int32_t* h_pos_ = nullptr;
+    int32_t* h_len_ = nullptr;
+    int32_t* h_mtp_len_ = nullptr;
+    int32_t* h_tail_ = nullptr;
     int32_t* h_ids_ = nullptr;
     float* h_x_ = nullptr;
     int pin_cap_ = 0;                  ///< the tokens they hold
     bool pin_rows(int T, std::string& err);
+    cudaEvent_t ids_ev_ = nullptr;     ///< signals router ids + activations D2H completion ahead of shared_rows
 
     /// The routed experts of one block, allocated once with the pass (a block is the tier's window, not the chunk's).
     void* x_q8_ = nullptr;             ///< the block's activations, one q8_1 row per token

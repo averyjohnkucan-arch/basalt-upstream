@@ -6,14 +6,18 @@
 // on its own slots, so a window of pools is fully parallel.
 #include "models/glm5next/kernels/kpool.hpp"
 
+#include "basalt/kernels/pdl.hpp"
+
 #include <cuda_runtime.h>
 
 namespace basalt::models::glm5next {
 namespace {
 
-__global__ void kpool_compress_kernel(const float* __restrict__ key, const float* __restrict__ gate,
-                                      const float* __restrict__ ape, float* __restrict__ out, int n_pools, int kpool,
+__global__ void kpool_compress_kernel(const float* key, const float* gate,
+                                      const float* ape, float* __restrict__ out, int n_pools, int kpool,
                                       int head_dim) {
+    basalt::kernels::pdl_wait();
+    basalt::kernels::pdl_launch_dependents();
     const int gid = blockIdx.x * blockDim.x + threadIdx.x;
     const int total = n_pools * head_dim;
     if (gid >= total) return;
@@ -41,10 +45,12 @@ __global__ void kpool_compress_kernel(const float* __restrict__ key, const float
 }
 
 // Pool j of the window: its kpool rows, the ones before the window from the pending slots, the rest from the window.
-__global__ void kpool_stage_kernel(const float* __restrict__ key, const float* __restrict__ gate,
-                                   const float* __restrict__ pend, size_t pend_rows, float* __restrict__ stage_k,
+__global__ void kpool_stage_kernel(const float* key, const float* gate,
+                                   const float* pend, size_t pend_rows, float* __restrict__ stage_k,
                                    float* __restrict__ stage_g, long long first, long long pos, int n_new, int kpool,
                                    int head_dim) {
+    basalt::kernels::pdl_wait();
+    basalt::kernels::pdl_launch_dependents();
     const long long gid = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     if (gid >= (long long) n_new * kpool * head_dim) return;
     const int d = (int) (gid % head_dim);
@@ -63,8 +69,10 @@ __global__ void kpool_stage_kernel(const float* __restrict__ key, const float* _
 }
 
 // Pending slot s: the window's last token in it, if the window has one.
-__global__ void kpool_pend_kernel(const float* __restrict__ key, const float* __restrict__ gate, float* __restrict__ pend,
+__global__ void kpool_pend_kernel(const float* key, const float* gate, float* __restrict__ pend,
                                   size_t pend_rows, long long pos, int T, int kpool, int head_dim) {
+    basalt::kernels::pdl_wait();
+    basalt::kernels::pdl_launch_dependents();
     const int gid = blockIdx.x * blockDim.x + threadIdx.x;
     if (gid >= (kpool - 1) * head_dim) return;
     const int s = gid / head_dim, d = gid % head_dim;
@@ -86,13 +94,15 @@ void kpool_stage(const float* key, const float* gate, float* pend, size_t pend_r
     const int block = 256;
     if (n_new > 0) {
         const long long total = (long long) n_new * kpool * head_dim;
-        kpool_stage_kernel<<<(unsigned) ((total + block - 1) / block), block, 0, stream>>>(
-            key, gate, pend, pend_rows, stage_k, stage_g, first, pos, n_new, kpool, head_dim);
+        basalt::kernels::launch_pdl(kpool_stage_kernel, dim3((unsigned) ((total + block - 1) / block)),
+                                    dim3((unsigned) block), 0, stream, key, gate, pend, pend_rows, stage_k, stage_g,
+                                    first, pos, n_new, kpool, head_dim);
     }
     if (kpool > 1) {
         const int total = (kpool - 1) * head_dim;
-        kpool_pend_kernel<<<(total + block - 1) / block, block, 0, stream>>>(key, gate, pend, pend_rows, pos, T, kpool,
-                                                                            head_dim);
+        basalt::kernels::launch_pdl(kpool_pend_kernel, dim3((unsigned) ((total + block - 1) / block)),
+                                    dim3((unsigned) block), 0, stream, key, gate, pend, pend_rows, pos, T, kpool,
+                                    head_dim);
     }
 }
 
@@ -101,8 +111,8 @@ void kpool_compress(const float* key, const float* gate, const float* ape, float
     if (n_pools <= 0 || kpool <= 0 || kpool > kPoolMax || head_dim <= 0) return;
     const int total = n_pools * head_dim;
     const int block = 256;
-    kpool_compress_kernel<<<(total + block - 1) / block, block, 0, stream>>>(key, gate, ape, out, n_pools, kpool,
-                                                                              head_dim);
+    basalt::kernels::launch_pdl(kpool_compress_kernel, dim3((unsigned) ((total + block - 1) / block)),
+                                dim3((unsigned) block), 0, stream, key, gate, ape, out, n_pools, kpool, head_dim);
 }
 
 }  // namespace basalt::models::glm5next

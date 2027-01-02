@@ -22,6 +22,7 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/mhc.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/row_norm.hpp"
 #include "basalt/kernels/router.hpp"
 #include "basalt/platform/file.hpp"  // pread_all, for one embedding row
@@ -270,6 +271,7 @@ GlmForward::GlmForward(GlmSession& session, std::string& err)
                           "not run",
                           model_.has_draft_experts() ? "have no tier" : "have no grouped kernel for the card");
     }
+    if (ok_ && !ck(cudaEventCreateWithFlags(&ids_ev_, cudaEventDisableTiming), "expert ids event", err)) ok_ = false;
     if (ok_ && model_.wide_windows_asked()) {
         const uint64_t b = (uint64_t) n_kda * kda_first_floats(geo_) * sizeof(float);
         if (ck(cudaMalloc(reinterpret_cast<void**>(&kda_first_), b), "drafted window's KDA state", err))
@@ -321,7 +323,12 @@ GlmForward::~GlmForward() {
     for (void* p : plan_dev_)
         if (p) cudaFree(p);
     if (h_join_) cudaFreeHost(h_join_);
+    if (ids_ev_) cudaEventDestroy(ids_ev_);
     delete prompt_;
+    if (h_pos_) cudaFreeHost(h_pos_);
+    if (h_len_) cudaFreeHost(h_len_);
+    if (h_mtp_len_) cudaFreeHost(h_mtp_len_);
+    if (h_tail_) cudaFreeHost(h_tail_);
     if (h_ids_) cudaFreeHost(h_ids_);
     if (h_x_) cudaFreeHost(h_x_);
     delete s_;
@@ -342,12 +349,25 @@ void GlmForward::free_scratch() {
 
 bool GlmForward::pin_rows(int T, std::string& err) {
     if (T <= pin_cap_) return true;
+    if (h_pos_) cudaFreeHost(h_pos_);
+    if (h_len_) cudaFreeHost(h_len_);
+    if (h_mtp_len_) cudaFreeHost(h_mtp_len_);
+    if (h_tail_) cudaFreeHost(h_tail_);
     if (h_ids_) cudaFreeHost(h_ids_);
     if (h_x_) cudaFreeHost(h_x_);
-    h_ids_ = nullptr;
+    h_pos_ = h_len_ = h_mtp_len_ = h_tail_ = h_ids_ = nullptr;
     h_x_ = nullptr;
     pin_cap_ = 0;
-    if (!ck(cudaHostAlloc(reinterpret_cast<void**>(&h_ids_), (size_t) T * geo_.n_used * sizeof(int32_t),
+    const size_t tail_slots = (size_t) std::max(1, geo_.kpool - 1);
+    if (!ck(cudaHostAlloc(reinterpret_cast<void**>(&h_pos_), (size_t) T * sizeof(int32_t), cudaHostAllocDefault),
+            "pinned positions", err) ||
+        !ck(cudaHostAlloc(reinterpret_cast<void**>(&h_len_), (size_t) T * sizeof(int32_t), cudaHostAllocDefault),
+            "pinned cache lengths", err) ||
+        !ck(cudaHostAlloc(reinterpret_cast<void**>(&h_mtp_len_), (size_t) T * sizeof(int32_t), cudaHostAllocDefault),
+            "pinned mtp cache lengths", err) ||
+        !ck(cudaHostAlloc(reinterpret_cast<void**>(&h_tail_), tail_slots * (size_t) T * sizeof(int32_t),
+                          cudaHostAllocDefault), "pinned tail cells", err) ||
+        !ck(cudaHostAlloc(reinterpret_cast<void**>(&h_ids_), (size_t) T * geo_.n_used * sizeof(int32_t),
                           cudaHostAllocDefault), "pinned expert ids", err) ||
         !ck(cudaHostAlloc(reinterpret_cast<void**>(&h_x_), (size_t) T * geo_.n_embd * sizeof(float),
                           cudaHostAllocDefault), "pinned expert activations", err))
@@ -573,16 +593,15 @@ bool GlmForward::run(int seq, const int32_t* tokens, int n_tokens, int64_t pos, 
     }
     Scratch* s = s_;
     const int E = geo_.n_embd;
-    host_pos_.resize(n_tokens);
-    host_len_.resize(n_tokens);
+    if (!pin_rows(n_tokens, err)) return false;
     for (int t = 0; t < n_tokens; ++t) {
-        host_pos_[t] = (int32_t) (pos + t);
-        host_len_[t] = (int32_t) (pos + t + 1);
+        h_pos_[t] = (int32_t) (pos + t);
+        h_len_[t] = (int32_t) (pos + t + 1);
     }
     // The window's positions and cache lengths, once for every sparse layer that reads them.
-    if (!ck(cudaMemcpyAsync(s->pos_i32, host_pos_.data(), (size_t) n_tokens * sizeof(int32_t), cudaMemcpyHostToDevice,
+    if (!ck(cudaMemcpyAsync(s->pos_i32, h_pos_, (size_t) n_tokens * sizeof(int32_t), cudaMemcpyHostToDevice,
                             session_.stream()), "positions", err) ||
-        !ck(cudaMemcpyAsync(s->cache_len, host_len_.data(), (size_t) n_tokens * sizeof(int32_t),
+        !ck(cudaMemcpyAsync(s->cache_len, h_len_, (size_t) n_tokens * sizeof(int32_t),
                             cudaMemcpyHostToDevice, session_.stream()), "cache lengths", err))
         return false;
 
@@ -604,7 +623,9 @@ bool GlmForward::run(int seq, const int32_t* tokens, int n_tokens, int64_t pos, 
     int kda_layer = 0, mla_layer = 0;
     float* x = s->streams[0];
     float* other = s->streams[1];
-    for (int il = 0, nl = geo_.n_model_layers(); il < nl; ++il) {
+    {
+        const kernels::PdlScope pdl(n_tokens <= kExpertRows, true);
+        for (int il = 0, nl = geo_.n_model_layers(); il < nl; ++il) {
         // --- the attention sublayer: its own mixes first, then the collapse those mixes feed, then the expansion
         // back. Each sublayer collapses with its own hyper-connection's `pre` (the reference's attn_hc / ffn_hc), and
         // the same mix set also carries the post/comb that expand that sublayer's own branch output.
@@ -638,40 +659,41 @@ bool GlmForward::run(int seq, const int32_t* tokens, int n_tokens, int64_t pos, 
         // The block ends where it began: `x` holds the streams its FFN left, and the next block reads `x`. The two
         // hc_posts alternate inside the block - attention reads `x` and writes `other`, the FFN reads `other` and
         // writes `x` - so swapping buffers here would drop this block's FFN out of the residual stream.
-    }
+        }
 
-    // the head: the unweighted mean of the four streams, its norm, then the projection of the window's last row
-    kernels::hc_pre(x, s->hc_head, kHcMult, n_tokens, E, s->hsum, session_.stream());
-    const float* ow = weight(-1, "output_norm.weight", err);
-    if (!ow) return false;
-    kernels::rms_norm_rows(s->hsum, ow, n_tokens, E, geo_.rms_eps, s->normed, session_.stream());
-    // A drafted window needs a pick per row, so its rows all go through the output projection. Their buffer is the one
-    // allocation here that the window plan does not count: at most a few rows of vocab floats, inside the reserve the
-    // tier is told to leave for the pass.
-    const int rows = std::min(std::max(logit_rows, 1), n_tokens);
-    if (rows == 1) {
-        if (!proj(model_.tensor("output.weight"), s->normed + (size_t) (n_tokens - 1) * E, session_.logits(), 1,
-                  geo_.n_vocab, E, err)) return false;
-    } else {
-        const uint64_t bytes = (uint64_t) rows * geo_.n_vocab * sizeof(float);
-        if (bytes > row_bytes_) {
-            cudaFree(row_rows_);
-            row_rows_ = nullptr;
-            row_bytes_ = 0;
-            if (cudaMalloc(reinterpret_cast<void**>(&row_rows_), bytes) != cudaSuccess) {
-                err = "glm5next forward: the row logits of a " + std::to_string(rows) + "-row window: out of memory";
+        // the head: the unweighted mean of the four streams, its norm, then the projection of the window's last row
+        kernels::hc_pre(x, s->hc_head, kHcMult, n_tokens, E, s->hsum, session_.stream());
+        const float* ow = weight(-1, "output_norm.weight", err);
+        if (!ow) return false;
+        kernels::rms_norm_rows(s->hsum, ow, n_tokens, E, geo_.rms_eps, s->normed, session_.stream());
+        // A drafted window needs a pick per row, so its rows all go through the output projection. Their buffer is the
+        // one allocation here that the window plan does not count: at most a few rows of vocab floats, inside the
+        // reserve the tier is told to leave for the pass.
+        const int rows = std::min(std::max(logit_rows, 1), n_tokens);
+        if (rows == 1) {
+            if (!proj(model_.tensor("output.weight"), s->normed + (size_t) (n_tokens - 1) * E, session_.logits(), 1,
+                      geo_.n_vocab, E, err)) return false;
+        } else {
+            const uint64_t bytes = (uint64_t) rows * geo_.n_vocab * sizeof(float);
+            if (bytes > row_bytes_) {
+                cudaFree(row_rows_);
+                row_rows_ = nullptr;
+                row_bytes_ = 0;
+                if (cudaMalloc(reinterpret_cast<void**>(&row_rows_), bytes) != cudaSuccess) {
+                    err = "glm5next forward: the row logits of a " + std::to_string(rows) + "-row window: out of memory";
+                    return false;
+                }
+                row_bytes_ = bytes;
+            }
+            if (!proj(model_.tensor("output.weight"), s->normed + (size_t) (n_tokens - rows) * E, row_rows_, rows,
+                      geo_.n_vocab, E, err)) {
+                cudaFree(row_rows_);
+                row_rows_ = nullptr;
+                row_bytes_ = 0;
                 return false;
             }
-            row_bytes_ = bytes;
+            logit_rows_ = rows;
         }
-        if (!proj(model_.tensor("output.weight"), s->normed + (size_t) (n_tokens - rows) * E, row_rows_, rows,
-                  geo_.n_vocab, E, err)) {
-            cudaFree(row_rows_);
-            row_rows_ = nullptr;
-            row_bytes_ = 0;
-            return false;
-        }
-        logit_rows_ = rows;
     }
     // The drafter's cache rows this window completes. It runs inside the window's own pass because everything it
     // reads - the collapsed hiddens, the indexer's cells, the scratch - belongs to this window.

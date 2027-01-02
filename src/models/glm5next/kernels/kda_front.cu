@@ -8,6 +8,8 @@
 // hc <= 1024 (the model's is 128).
 #include "models/glm5next/kernels/kda_front.hpp"
 
+#include "basalt/kernels/pdl.hpp"
+
 #include <cuda_runtime.h>
 
 namespace basalt::models::glm5next {
@@ -21,12 +23,14 @@ struct FrontStrides {
     float* dot = nullptr;   ///< a run's: dot(qn, kn) of each head, the recurrence's fold of it, at beta + n_heads
 };
 
-__global__ void kda_front_kernel(const float* __restrict__ x, size_t x_stride, const float* __restrict__ hist,
-                                 const float* __restrict__ conv, const float* __restrict__ a, const float* __restrict__ dt,
-                                 const float* __restrict__ a_neg, const float* __restrict__ b_raw, float* __restrict__ qn,
+__global__ void kda_front_kernel(const float* x, size_t x_stride, const float* hist,
+                                 const float* conv, const float* a, const float* dt,
+                                 const float* a_neg, const float* b_raw, float* __restrict__ qn,
                                  float* __restrict__ kn, float* __restrict__ vout, float* __restrict__ g,
                                  float* __restrict__ beta, int hc, FrontStrides tok) {
     const size_t t = blockIdx.y;
+    basalt::kernels::pdl_wait();
+    basalt::kernels::pdl_launch_dependents();
     x += t * tok.x;
     hist += t * tok.hist;
     a += t * tok.a;
@@ -103,8 +107,8 @@ void kda_front(const float* x, size_t x_stride, const float* hist, const float* 
                const float* a_neg, const float* b_raw, float* qn, float* kn, float* vout, float* g, float* beta,
                int n_heads, int hc, cudaStream_t stream) {
     if (n_heads <= 0 || hc <= 0 || hc > 1024) return;
-    kda_front_kernel<<<n_heads, hc, 0, stream>>>(x, x_stride, hist, conv, a, dt, a_neg, b_raw, qn, kn, vout, g, beta,
-                                                 hc, FrontStrides{});
+    basalt::kernels::launch_pdl(kda_front_kernel, dim3((unsigned) n_heads), dim3((unsigned) hc), 0, stream,
+                                x, x_stride, hist, conv, a, dt, a_neg, b_raw, qn, kn, vout, g, beta, hc, FrontStrides{});
 }
 
 void kda_front_rows(const float* ext, const float* conv, const float* a, const float* dt, const float* a_neg,
@@ -119,9 +123,9 @@ void kda_front_rows(const float* ext, const float* conv, const float* a, const f
     tok.out = front;
     tok.beta = front;
     tok.dot = fronts + 4 * n + (size_t) n_heads;
-    kda_front_kernel<<<dim3((unsigned) n_heads, (unsigned) rows), hc, 0, stream>>>(
-        ext + 3 * row, n, ext, conv, a, dt, a_neg, b_raw, fronts, fronts + n, fronts + 2 * n, fronts + 3 * n,
-        fronts + 4 * n, hc, tok);
+    basalt::kernels::launch_pdl(kda_front_kernel, dim3((unsigned) n_heads, (unsigned) rows), dim3((unsigned) hc), 0,
+                                stream, ext + 3 * row, n, ext, conv, a, dt, a_neg, b_raw, fronts, fronts + n,
+                                fronts + 2 * n, fronts + 3 * n, fronts + 4 * n, hc, tok);
 }
 
 }  // namespace basalt::models::glm5next

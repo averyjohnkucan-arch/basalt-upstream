@@ -5,6 +5,8 @@
 // Pure index arithmetic, so a CPU oracle reproduces it exactly.
 #include "models/glm5next/kernels/cell_expand.hpp"
 
+#include "basalt/kernels/pdl.hpp"
+
 #include <cuda_runtime.h>
 
 #include <cstdint>
@@ -12,9 +14,11 @@
 namespace basalt::models::glm5next {
 namespace {
 
-__global__ void cell_expand_kernel(const int32_t* __restrict__ top_pools, const int32_t* __restrict__ pool_idxs,
-                                   const int32_t* __restrict__ tail_idxs, int32_t sentinel, int32_t* __restrict__ ids_out,
+__global__ void cell_expand_kernel(const int32_t* top_pools, const int32_t* pool_idxs,
+                                   const int32_t* tail_idxs, int32_t sentinel, int32_t* __restrict__ ids_out,
                                    int n_pool, int kpool, int n_top_pool, bool use_tail, int n_sel) {
+    basalt::kernels::pdl_wait();
+    basalt::kernels::pdl_launch_dependents();
     const int t = blockIdx.x;
     for (int j = threadIdx.x; j < n_sel; j += blockDim.x) {
         int32_t cell = -1;
@@ -58,8 +62,9 @@ void cell_expand(const int32_t* top_pools, const int32_t* pool_idxs, const int32
     if (n_tokens <= 0 || kpool <= 0) return;
     const int n_sel = cell_expand_n_sel(kpool, n_top_pool, use_tail);
     const int threads = 128;
-    cell_expand_kernel<<<n_tokens, threads, 0, stream>>>(top_pools, pool_idxs, tail_idxs, sentinel, ids_out, n_pool,
-                                                         kpool, n_top_pool, use_tail, n_sel);
+    basalt::kernels::launch_pdl(cell_expand_kernel, dim3((unsigned) n_tokens), dim3((unsigned) threads), 0, stream,
+                                top_pools, pool_idxs, tail_idxs, sentinel, ids_out, n_pool, kpool, n_top_pool, use_tail,
+                                n_sel);
 }
 
 }  // namespace basalt::models::glm5next

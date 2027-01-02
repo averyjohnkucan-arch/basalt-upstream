@@ -8,6 +8,8 @@
 // model's is 128 too), and the head's row-owning threads are the first dv of it.
 #include "models/glm5next/kernels/kda.hpp"
 
+#include "basalt/kernels/pdl.hpp"
+
 #include <cuda_runtime.h>
 
 #include <type_traits>
@@ -17,10 +19,12 @@ namespace {
 
 constexpr int kMaxDk = 256;
 
-__global__ void kda_step_kernel(float* __restrict__ state, const float* __restrict__ q, const float* __restrict__ k,
-                                const float* __restrict__ v, const float* __restrict__ g, const float* __restrict__ beta,
+__global__ void kda_step_kernel(float* __restrict__ state, const float* q, const float* k,
+                                const float* v, const float* g, const float* beta,
                                 float* __restrict__ out, int dk, int dv) {
     __shared__ float sqg[kMaxDk], skg[kMaxDk], sk[kMaxDk], sdotqk;
+    basalt::kernels::pdl_wait();
+    basalt::kernels::pdl_launch_dependents();
     const int head = blockIdx.x;
     const int tid = threadIdx.x;
 
@@ -65,12 +69,14 @@ template <int DK>
 constexpr int kScanRows = DK < 32 ? DK : 32;
 
 template <int DK>
-__global__ void __launch_bounds__(kScanRows<DK>) kda_scan_kernel(float* __restrict__ state, const float* __restrict__ fronts,
+__global__ void __launch_bounds__(kScanRows<DK>) kda_scan_kernel(float* __restrict__ state, const float* fronts,
                                                             float* __restrict__ out, float* __restrict__ first,
                                                             int rows, int n_heads, int dv) {
     constexpr int RB = kScanRows<DK>;
     constexpr int PER = (DK + RB - 1) / RB;   // channels of q, k and g a thread brings in per token
     __shared__ __align__(16) float sqg[DK], skg[DK], sk[DK], sg[DK];
+    basalt::kernels::pdl_wait();
+    basalt::kernels::pdl_launch_dependents();
     const int splits = dv / RB;
     const int head = blockIdx.x / splits, r0 = (blockIdx.x % splits) * RB, tid = threadIdx.x;
     const size_t n = (size_t) n_heads * DK, front = 4 * n + 2 * (size_t) n_heads, nv = (size_t) n_heads * dv;
@@ -137,7 +143,8 @@ bool kda_scan(float* state, const float* fronts, float* out, int rows, int n_hea
     if (rows <= 0 || n_heads <= 0 || dv != dk) return false;
     const auto go = [&](auto tag) {
         constexpr int DK = decltype(tag)::value, RB = kScanRows<DK>;
-        kda_scan_kernel<DK><<<n_heads * (dv / RB), RB, 0, stream>>>(state, fronts, out, first, rows, n_heads, dv);
+        basalt::kernels::launch_pdl(kda_scan_kernel<DK>, dim3((unsigned) (n_heads * (dv / RB))), dim3((unsigned) RB),
+                                    0, stream, state, fronts, out, first, rows, n_heads, dv);
         return true;
     };
     switch (dk) {
@@ -153,7 +160,8 @@ void kda_step(const float* state, const float* q, const float* k, const float* v
               float* out, int n_heads, int dk, int dv, cudaStream_t stream) {
     if (n_heads <= 0 || dk <= 0 || dk > kMaxDk || dv <= 0) return;
     const int threads = ((dv + 31) / 32) * 32;
-    kda_step_kernel<<<n_heads, threads, 0, stream>>>(const_cast<float*>(state), q, k, v, g, beta, out, dk, dv);
+    basalt::kernels::launch_pdl(kda_step_kernel, dim3((unsigned) n_heads), dim3((unsigned) threads), 0, stream,
+                                const_cast<float*>(state), q, k, v, g, beta, out, dk, dv);
 }
 
 }  // namespace basalt::models::glm5next

@@ -6,6 +6,8 @@
 // reference.
 #include "models/glm5next/kernels/kda_norm.hpp"
 
+#include "basalt/kernels/pdl.hpp"
+
 #include <cuda_runtime.h>
 
 namespace basalt::models::glm5next {
@@ -13,8 +15,10 @@ namespace {
 
 constexpr int kMaxQ = 32;  // hd <= 1024
 
-__global__ void kda_norm_kernel(const float* __restrict__ o, const float* __restrict__ z, const float* __restrict__ w,
+__global__ void kda_norm_kernel(const float* o, const float* z, const float* w,
                                 float* __restrict__ out, int n_rows, int hd, float eps) {
+    basalt::kernels::pdl_wait();
+    basalt::kernels::pdl_launch_dependents();
     const int row = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
     if (row >= n_rows) return;
     const int lane = threadIdx.x & 31;
@@ -48,7 +52,8 @@ void kda_norm(const float* o, const float* z, const float* w, float* out, int n_
               cudaStream_t stream) {
     if (n_rows <= 0 || hd <= 0 || hd > kMaxQ * 32) return;  // the widths this kernel's quarters can hold
     const int warps = 8;
-    kda_norm_kernel<<<(n_rows + warps - 1) / warps, warps * 32, 0, stream>>>(o, z, w, out, n_rows, hd, eps);
+    basalt::kernels::launch_pdl(kda_norm_kernel, dim3((unsigned) ((n_rows + warps - 1) / warps)),
+                                dim3((unsigned) (warps * 32)), 0, stream, o, z, w, out, n_rows, hd, eps);
 }
 
 }  // namespace basalt::models::glm5next

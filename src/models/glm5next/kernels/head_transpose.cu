@@ -6,11 +6,15 @@
 // window pays one permutation. Four floats a thread where the width allows it; the copy is bandwidth, not work.
 #include "models/glm5next/kernels/head_transpose.hpp"
 
+#include "basalt/kernels/pdl.hpp"
+
 namespace basalt::models::glm5next {
 namespace {
 
-__global__ void head_major_kernel(const float4* __restrict__ x, float4* __restrict__ xt, int n_tok, int n_head,
+__global__ void head_major_kernel(const float4* x, float4* __restrict__ xt, int n_tok, int n_head,
                                   int width4) {
+    basalt::kernels::pdl_wait();
+    basalt::kernels::pdl_launch_dependents();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n_tok * n_head * width4) return;
     const int t = i / (n_head * width4);
@@ -20,8 +24,10 @@ __global__ void head_major_kernel(const float4* __restrict__ x, float4* __restri
     xt[((size_t) h * n_tok + t) * width4 + d] = x[((size_t) t * n_head + h) * width4 + d];
 }
 
-__global__ void head_store_kernel(const float4* __restrict__ src, float4* __restrict__ y, int n_tok, int n_head,
+__global__ void head_store_kernel(const float4* src, float4* __restrict__ y, int n_tok, int n_head,
                                   int head, int width4) {
+    basalt::kernels::pdl_wait();
+    basalt::kernels::pdl_launch_dependents();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n_tok * width4) return;
     const int t = i / width4;
@@ -34,15 +40,15 @@ __global__ void head_store_kernel(const float4* __restrict__ src, float4* __rest
 void head_major(const float* x, float* xt, int n_tok, int n_head, int width, cudaStream_t stream) {
     if (width % 4 || n_tok <= 0 || n_head <= 0) return;
     const int total = n_tok * n_head * (width / 4);
-    head_major_kernel<<<(total + 255) / 256, 256, 0, stream>>>((const float4*) x, (float4*) xt, n_tok, n_head,
-                                                                width / 4);
+    basalt::kernels::launch_pdl(head_major_kernel, dim3((unsigned) ((total + 255) / 256)), dim3(256u), 0, stream,
+                                (const float4*) x, (float4*) xt, n_tok, n_head, width / 4);
 }
 
 void head_store(const float* src, float* y, int n_tok, int n_head, int head, int width, cudaStream_t stream) {
     if (width % 4 || n_tok <= 0 || n_head <= 0 || head < 0 || head >= n_head) return;
     const int total = n_tok * (width / 4);
-    head_store_kernel<<<(total + 255) / 256, 256, 0, stream>>>((const float4*) src, (float4*) y, n_tok, n_head, head,
-                                                                width / 4);
+    basalt::kernels::launch_pdl(head_store_kernel, dim3((unsigned) ((total + 255) / 256)), dim3(256u), 0, stream,
+                                (const float4*) src, (float4*) y, n_tok, n_head, head, width / 4);
 }
 
 }  // namespace basalt::models::glm5next

@@ -7,6 +7,7 @@
 #include "models/glm5next/kernels/idx_score.hpp"
 
 #include "basalt/kernels/mqa_chunk.cuh"
+#include "basalt/kernels/pdl.hpp"
 
 #include <cuda_runtime.h>
 
@@ -23,10 +24,12 @@ __device__ __forceinline__ float warp_sum(float v) {
 }
 
 __global__ void __launch_bounds__(kThreads)
-idx_score_kernel(const float* __restrict__ iq, const float* __restrict__ w, const float* __restrict__ pooled,
-                 const int32_t* __restrict__ pos, float* __restrict__ scores, int n_pool, int n_head, int head_dim,
+idx_score_kernel(const float* iq, const float* w, const float* pooled,
+                 const int32_t* pos, float* __restrict__ scores, int n_pool, int n_head, int head_dim,
                  int pool, float w_scale) {
     extern __shared__ float smem[];
+    basalt::kernels::pdl_wait();
+    basalt::kernels::pdl_launch_dependents();
     float* q = smem;                          // [n_head][head_dim]
     float* ww = smem + n_head * head_dim;     // [n_head]
     float* heads = ww + n_head;               // [kWarps][32]: a pool's head dots, by warp
@@ -106,8 +109,8 @@ void idx_score(const float* iq, const float* w, const float* pooled, const int32
     const int gy = row_groups < want ? row_groups : want < 65535 ? want : 65535;
     const size_t smem = (size_t) (n_head * head_dim + n_head + kWarps * 32) * sizeof(float);
     const dim3 grid(n_tokens, gy);
-    idx_score_kernel<<<grid, kThreads, smem, stream>>>(iq, w, pooled, pos, scores, n_pool, n_head, head_dim, pool,
-                                                       w_scale);
+    basalt::kernels::launch_pdl(idx_score_kernel, grid, dim3((unsigned) kThreads), smem, stream, iq, w, pooled, pos,
+                                scores, n_pool, n_head, head_dim, pool, w_scale);
 }
 
 }  // namespace basalt::models::glm5next

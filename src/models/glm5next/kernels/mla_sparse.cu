@@ -9,6 +9,7 @@
 #include "models/glm5next/kernels/mla_sparse.hpp"
 
 #include "basalt/kernels/mqa_chunk.cuh"
+#include "basalt/kernels/pdl.hpp"
 
 #include <cuda_runtime.h>
 
@@ -38,12 +39,14 @@ struct RowF32 {
 
 // One block per (chunk of cells, group of HB heads, token). All chunks gather from the one latent cache by ids.
 template <int kHeadsPerBlock>
-__global__ void __launch_bounds__(mqa::kThreads) mla_partial_kernel(const float* __restrict__ q_abs,
-                                                                    const float* __restrict__ latent,
-                                                                    const int32_t* __restrict__ ids,
-                                                                    const int32_t* __restrict__ cache_len, float scale,
+__global__ void __launch_bounds__(mqa::kThreads) mla_partial_kernel(const float* q_abs,
+                                                                    const float* latent,
+                                                                    const int32_t* ids,
+                                                                    const int32_t* cache_len, float scale,
                                                                     int n_head, int n_sel, int n_chunks, float* o_part,
                                                                     float* ml) {
+    basalt::kernels::pdl_wait();
+    basalt::kernels::pdl_launch_dependents();
     const int slot = blockIdx.x;
     const int c = slot;
     const int head0 = blockIdx.y * kHeadsPerBlock;
@@ -84,9 +87,11 @@ __global__ void __launch_bounds__(mqa::kThreads) mla_partial_kernel(const float*
 }
 
 // Merge one head's chunks into its weighted latent (no sink, no rope). Thread tid takes latent values 2*tid, 2*tid+1.
-__global__ void __launch_bounds__(mqa::kLatent / 2) mla_merge_kernel(const float* __restrict__ o_part,
-                                                                     const float* __restrict__ ml, int n_chunks,
+__global__ void __launch_bounds__(mqa::kLatent / 2) mla_merge_kernel(const float* o_part,
+                                                                     const float* ml, int n_chunks,
                                                                      int n_head, float* __restrict__ out) {
+    basalt::kernels::pdl_wait();
+    basalt::kernels::pdl_launch_dependents();
     const int h = blockIdx.x, t = blockIdx.y;
     const int tid = threadIdx.x;
     const size_t head = (size_t) t * n_head + h;
@@ -123,12 +128,15 @@ void mla_sparse(const float* q_abs, const float* latent, const int32_t* ids, con
     float* o_part = workspace;
     float* ml = workspace + (size_t) n_tokens * n_head * n_chunks * mqa::kLatent;
     if (n_head % 16 == 0)
-        mla_partial_kernel<16><<<dim3(n_chunks, n_head / 16, n_tokens), mqa::kThreads, 0, stream>>>(
-            q_abs, latent, ids, cache_len, scale, n_head, n_sel, n_chunks, o_part, ml);
+        basalt::kernels::launch_pdl(mla_partial_kernel<16>, dim3(n_chunks, n_head / 16, n_tokens),
+                                    dim3((unsigned) mqa::kThreads), 0, stream, q_abs, latent, ids, cache_len, scale,
+                                    n_head, n_sel, n_chunks, o_part, ml);
     else
-        mla_partial_kernel<8><<<dim3(n_chunks, n_head / 8, n_tokens), mqa::kThreads, 0, stream>>>(
-            q_abs, latent, ids, cache_len, scale, n_head, n_sel, n_chunks, o_part, ml);
-    mla_merge_kernel<<<dim3(n_head, n_tokens), mqa::kLatent / 2, 0, stream>>>(o_part, ml, n_chunks, n_head, out);
+        basalt::kernels::launch_pdl(mla_partial_kernel<8>, dim3(n_chunks, n_head / 8, n_tokens),
+                                    dim3((unsigned) mqa::kThreads), 0, stream, q_abs, latent, ids, cache_len, scale,
+                                    n_head, n_sel, n_chunks, o_part, ml);
+    basalt::kernels::launch_pdl(mla_merge_kernel, dim3(n_head, n_tokens), dim3((unsigned) (mqa::kLatent / 2)), 0, stream,
+                                o_part, ml, n_chunks, n_head, out);
 }
 
 }  // namespace basalt::models::glm5next
