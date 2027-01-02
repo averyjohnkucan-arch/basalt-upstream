@@ -532,7 +532,7 @@ bool PromptMoe::open_ring() {
     ring_cap_ = (int) ((bytes - past) / 2 / stride_);
     const size_t bnd_bytes = 2 * ((size_t) g.n_expert + 1) * sizeof(int32_t);
     const size_t ptr_bytes = (size_t) g.n_expert * sizeof(void*);
-    bool ok = cudaMemset(ring_ + bytes - past, 0, past) == cudaSuccess;
+    bool ok = cudaMemsetAsync(ring_ + bytes - past, 0, past, stream_) == cudaSuccess;
     for (int i = 0; i < 2 && ok; ++i)
         ok = cudaMalloc((void**) &rb_dev_[i], bnd_bytes) == cudaSuccess &&
              cudaHostAlloc((void**) &rb_pin_[i], bnd_bytes, cudaHostAllocDefault) == cudaSuccess &&

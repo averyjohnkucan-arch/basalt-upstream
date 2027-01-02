@@ -144,7 +144,7 @@ GlmForward::GlmForward(GlmSession& session, std::string& err)
     if (err.empty() && kqmax_ > 0) {
         const size_t qbytes = kernels::native_q8_1_bytes(kqmax_, kMmvqCols) + kQ8Slack;
         if (!ck(cudaMalloc(&dq8_, qbytes), "quantized projection activations", err) ||
-            !ck(cudaMemset(dq8_, 0, qbytes), "quantized projection activations", err)) {
+            !ck(cudaMemsetAsync(dq8_, 0, qbytes, session_.stream()), "quantized projection activations", err)) {
             if (dq8_) cudaFree(dq8_);
             dq8_ = nullptr;
         } else {
@@ -234,12 +234,14 @@ GlmForward::GlmForward(GlmSession& session, std::string& err)
             for (int d = 0; d < D; ++d)
                 for (int tap = 0; tap < geo_.conv; ++tap)
                     trans[(size_t) tap * D + d] = host[(size_t) d * geo_.conv + tap];
-            if (!ck(cudaMemcpy(conv_pack_ + ((size_t) kl * 3 + s) * geo_.conv * D, trans.data(),
-                              trans.size() * sizeof(float), cudaMemcpyHostToDevice), "packed KDA conv", err)) break;
+            if (!ck(cudaMemcpyAsync(conv_pack_ + ((size_t) kl * 3 + s) * geo_.conv * D, trans.data(),
+                                    trans.size() * sizeof(float), cudaMemcpyHostToDevice, session_.stream()),
+                    "packed KDA conv", err)) break;
         }
         if (!err.empty()) break;
         ++kl;
     }
+    if (err.empty()) (void) ck(cudaStreamSynchronize(session_.stream()), "packed KDA conv sync", err);
     if (err.empty() && kl != n_kda) err = "glm5next forward: the pack has " + std::to_string(kl) +
                                           " KDA layers with the geometry's projections, its geometry describes " +
                                           std::to_string(n_kda);
@@ -255,8 +257,8 @@ GlmForward::GlmForward(GlmSession& session, std::string& err)
                "drafter cells", err) &&
             ck(cudaMalloc(reinterpret_cast<void**>(&mtp_logits_), (size_t) geo_.n_vocab * sizeof(float)),
                "drafter logits", err) &&
-            ck(cudaMemset(mtp_prev_h_, 0, (size_t) kMtpKeep * E * sizeof(float)), "empty drafter hidden", err) &&
-            ck(cudaMemset(mtp_prev_ids_, 0, (size_t) kMtpKeep * mtp_sel_stride_ * sizeof(int32_t)), "empty drafter cells", err)) {
+            ck(cudaMemsetAsync(mtp_prev_h_, 0, (size_t) kMtpKeep * E * sizeof(float), session_.stream()), "empty drafter hidden", err) &&
+            ck(cudaMemsetAsync(mtp_prev_ids_, 0, (size_t) kMtpKeep * mtp_sel_stride_ * sizeof(int32_t), session_.stream()), "empty drafter cells", err)) {
             drafts_ = true;
             held_bytes_ += ((uint64_t) kMtpKeep * (E + mtp_sel_stride_) + geo_.n_vocab) * sizeof(float);
         }
@@ -467,8 +469,9 @@ bool GlmForward::grow(int max_tokens, std::string& err) {
     // collapses with learned pre weights (feeding it the last block's FFN pre instead summed the streams at ~2, not 1,
     // and mixed them by the FFN's idea of which stream matters).
     std::vector<float> h((size_t) T * kHcMult, 1.0f / kHcMult);
-    if (!ck(cudaMemcpy(s->hc_head, h.data(), h.size() * sizeof(float), cudaMemcpyHostToDevice), "the head collapse",
-            err)) { free_scratch(); return false; }
+    if (!ck(cudaMemcpyAsync(s->hc_head, h.data(), h.size() * sizeof(float), cudaMemcpyHostToDevice, session_.stream()),
+            "the head collapse", err) ||
+        !ck(cudaStreamSynchronize(session_.stream()), "the head collapse sync", err)) { free_scratch(); return false; }
     if (mmq_ && !grow_mmq(T, err)) { free_scratch(); return false; }
     cap_ = T;
     return true;

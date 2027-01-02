@@ -49,8 +49,10 @@
                 cd.sum = cd.normed;
             }
             if (!ok || cudaStreamCreateWithFlags(&cd.stage_st, cudaStreamNonBlocking) != cudaSuccess ||
-                cudaEventCreate(&cd.stage_host[0]) != cudaSuccess || cudaEventCreate(&cd.stage_host[1]) != cudaSuccess ||
-                cudaEventCreate(&cd.stage_ready) != cudaSuccess || cudaEventCreate(&cd.stage_free) != cudaSuccess) {
+                cudaEventCreateWithFlags(&cd.stage_host[0], cudaEventDisableTiming) != cudaSuccess ||
+                cudaEventCreateWithFlags(&cd.stage_host[1], cudaEventDisableTiming) != cudaSuccess ||
+                cudaEventCreateWithFlags(&cd.stage_ready, cudaEventDisableTiming) != cudaSuccess ||
+                cudaEventCreateWithFlags(&cd.stage_free, cudaEventDisableTiming) != cudaSuccess) {
                 err = ok ? "cannot create the Engram staging stream" : "out of device memory for the prefill buffers";
                 return false;
             }
@@ -92,7 +94,7 @@
         if (nc_ > 1) {
             {
                 core::OnDevice here(dev_[0]);
-                if (cudaEventCreate(&ev_link_) != cudaSuccess) ev_link_ = nullptr;
+                if (cudaEventCreateWithFlags(&ev_link_, cudaEventDisableTiming) != cudaSuccess) ev_link_ = nullptr;
             }
             {
                 core::OnDevice here(dev_[1]);

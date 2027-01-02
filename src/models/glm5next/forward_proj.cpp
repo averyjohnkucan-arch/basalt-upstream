@@ -233,8 +233,8 @@ const void* GlmForward::mmq_weight(const DevTensor& w, int K, std::string& err) 
         if (mmq_src_[i] == w.ptr) return mmq_pad_[i];
     void* pad = nullptr;
     if (!ck(cudaMalloc(&pad, w.bytes + past), w.name.c_str(), err)) return nullptr;
-    if (!ck(cudaMemcpy(pad, w.ptr, w.bytes, cudaMemcpyDeviceToDevice), w.name.c_str(), err) ||
-        !ck(cudaMemset((uint8_t*) pad + w.bytes, 0, past), w.name.c_str(), err)) {
+    if (!ck(cudaMemcpyAsync(pad, w.ptr, w.bytes, cudaMemcpyDeviceToDevice, session_.stream()), w.name.c_str(), err) ||
+        !ck(cudaMemsetAsync((uint8_t*) pad + w.bytes, 0, past, session_.stream()), w.name.c_str(), err)) {
         cudaFree(pad);
         return nullptr;
     }
@@ -357,14 +357,17 @@ float* GlmForward::dequantized(const DevTensor& t, std::string& err, float* reus
         }
     }
     if (reuse && reuse_values >= values) {
-        if (!ck(cudaMemcpy(reuse, vals.data(), vals.size() * sizeof(float), cudaMemcpyHostToDevice), t.name.c_str(),
-                  err))
+        if (!ck(cudaMemcpyAsync(reuse, vals.data(), vals.size() * sizeof(float), cudaMemcpyHostToDevice,
+                                session_.stream()), t.name.c_str(), err) ||
+            !ck(cudaStreamSynchronize(session_.stream()), t.name.c_str(), err))
             return nullptr;
         return reuse;
     }
     float* out = nullptr;
     if (!ck(cudaMalloc(reinterpret_cast<void**>(&out), values * sizeof(float)), t.name.c_str(), err)) return nullptr;
-    if (!ck(cudaMemcpy(out, vals.data(), vals.size() * sizeof(float), cudaMemcpyHostToDevice), t.name.c_str(), err)) {
+    if (!ck(cudaMemcpyAsync(out, vals.data(), vals.size() * sizeof(float), cudaMemcpyHostToDevice, session_.stream()),
+            t.name.c_str(), err) ||
+        !ck(cudaStreamSynchronize(session_.stream()), t.name.c_str(), err)) {
         cudaFree(out);
         return nullptr;
     }

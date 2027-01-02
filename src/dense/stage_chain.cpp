@@ -170,7 +170,7 @@ bool chain_read(Model& m, SessionState& st, const int32_t* tokens, int n, int64_
         const core::OnDevice on(h.stage->dev);
         while (h.stage->stage_ev.size() < 2 * (size_t) chunks) {
             cudaEvent_t e = nullptr;
-            if (cudaEventCreate(&e) != cudaSuccess) {
+            if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) {
                 err = "cannot create CUDA events";
                 return false;
             }
@@ -358,7 +358,7 @@ bool split_read(Model& m, SessionState& st, const int32_t* tokens, int n, int64_
         const core::OnDevice on(L.dev);
         while (L.stage_ev.size() < 2 * (size_t) chunks) {
             cudaEvent_t e = nullptr;
-            if (cudaEventCreate(&e) != cudaSuccess) {
+            if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) {
                 err = "cannot create CUDA events";
                 return false;
             }

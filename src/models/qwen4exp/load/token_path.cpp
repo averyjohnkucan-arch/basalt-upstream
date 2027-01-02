@@ -76,7 +76,7 @@ int token_path(Context& context) {
         drive.d.d_dst = d_hit_dst;
         drive.d.h_slot.resize((size_t) K);
         cudaEvent_t hit_done = nullptr;
-        if (cudaEventCreate(&hit_done) != cudaSuccess) {
+        if (cudaEventCreateWithFlags(&hit_done, cudaEventDisableTiming) != cudaSuccess) {
             basalt::log::error("basalt generate", "the hit path could not create its probe event");
             return 1;
         }

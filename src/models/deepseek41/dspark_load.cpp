@@ -598,7 +598,7 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, std::string& err)
     }
     int least = 0, greatest = 0;
     cudaDeviceGetStreamPriorityRange(&least, &greatest);
-    if (cudaStreamCreate(&st) != cudaSuccess ||
+    if (cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) != cudaSuccess ||
         cudaStreamCreateWithFlags(&br_st, cudaStreamNonBlocking) != cudaSuccess ||
         cudaEventCreate(&ev0) != cudaSuccess || cudaEventCreate(&ev_body) != cudaSuccess ||
         cudaEventCreate(&ev1) != cudaSuccess ||
@@ -609,6 +609,10 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, std::string& err)
         cudaEventCreateWithFlags(&ev_free, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&ev_inject, cudaEventDisableTiming) != cudaSuccess) {
         err = "dspark: cannot create a stream";
+        return false;
+    }
+    if (cudaStreamSynchronize(nullptr) != cudaSuccess) {
+        err = "dspark: init zero sync failed";
         return false;
     }
     return true;

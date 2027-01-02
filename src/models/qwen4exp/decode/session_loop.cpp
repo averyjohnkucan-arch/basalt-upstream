@@ -39,7 +39,7 @@ bool SessionLoopScratch::init(size_t parts_bytes_in, std::string& err) {
         return false;
     }
     std::memset(y_miss, 0, parts_bytes);
-    if (cudaEventCreate(&probe) != cudaSuccess) {
+    if (cudaEventCreateWithFlags(&probe, cudaEventDisableTiming) != cudaSuccess) {
         err = "SessionLoopScratch: cudaEventCreate failed";
         free();
         return false;
@@ -312,7 +312,7 @@ bool session_capture_token(const WeightTable& tables, const ModelGeometry& g, Se
         return false;
     }
     cudaStream_t cs = nullptr;
-    if (cudaStreamCreate(&cs) != cudaSuccess) { err = "session_capture_token: stream create failed"; return false; }
+    if (cudaStreamCreateWithFlags(&cs, cudaStreamNonBlocking) != cudaSuccess) { err = "session_capture_token: stream create failed"; return false; }
     if (cudaStreamBeginCapture(cs, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         cudaStreamDestroy(cs);
         err = "session_capture_token: begin capture failed";

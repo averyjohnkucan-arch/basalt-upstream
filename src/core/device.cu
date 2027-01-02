@@ -560,7 +560,7 @@ double device_h2d_gbps(int ordinal) {
     cudaStream_t st = nullptr;
     cudaEvent_t ev[kCopies + 1] = {};
     bool ok = cudaHostAlloc(&host, kBytes, cudaHostAllocPortable) == cudaSuccess;
-    ok = ok && cudaMalloc(&dev, kBytes) == cudaSuccess && cudaStreamCreate(&st) == cudaSuccess;
+    ok = ok && cudaMalloc(&dev, kBytes) == cudaSuccess && cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess;
     for (cudaEvent_t& e : ev) ok = ok && cudaEventCreate(&e) == cudaSuccess;
     double best = 0;
     if (ok) {

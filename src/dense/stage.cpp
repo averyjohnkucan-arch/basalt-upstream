@@ -201,7 +201,7 @@ bool Stage::open(Model& main, int d, int l, const Weights& w, bool split, std::s
         const core::OnDevice on(dev);
         for (int j = 0; j < 2; ++j) {
             cudaEvent_t e = nullptr;
-            if (cudaEventCreate(&e) != cudaSuccess) {
+            if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) {
                 err = "cannot create CUDA events";
                 return false;
             }

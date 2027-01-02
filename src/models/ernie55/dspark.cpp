@@ -79,7 +79,7 @@ std::unique_ptr<ErnieDsparkDrafter> ErnieDsparkDrafter::plan_load(const ErnieMod
         }
     }
 
-    if (!ck(cudaStreamCreate(&p->stream), "stream", err) ||
+    if (!ck(cudaStreamCreateWithFlags(&p->stream, cudaStreamNonBlocking), "stream", err) ||
         !ck(cudaEventCreateWithFlags(&p->sync_ev, cudaEventDisableTiming), "event", err) ||
         !ck(cudaEventCreateWithFlags(&p->ids_ev, cudaEventDisableTiming), "event", err) ||
         !ck(cudaEventCreateWithFlags(&p->hint_ev, cudaEventDisableTiming), "event", err))
@@ -136,7 +136,7 @@ std::unique_ptr<ErnieDsparkDrafter> ErnieDsparkDrafter::plan_load(const ErnieMod
         }
         const uint64_t pad = (d.type == kTypeQ8_0) ? 256 : 0;
         if (!ck(cudaMalloc(&d.ptr, d.bytes + pad), name.c_str(), err)) return nullptr;
-        if (pad) cudaMemset((uint8_t*) d.ptr + d.bytes, 0, pad);
+        if (pad) cudaMemsetAsync((uint8_t*) d.ptr + d.bytes, 0, pad, p->stream);
         core::LoadItem it;
         it.file = file_handle;
         it.off = t.offset;
@@ -283,7 +283,7 @@ std::unique_ptr<ErnieDsparkDrafter> ErnieDsparkDrafter::plan_load(const ErnieMod
         !ck(cudaHostAlloc(&p->h_ent_tok, (size_t) max_entries * sizeof(int32_t), cudaHostAllocPortable), "h_ent_tok", err) ||
         !ck(cudaEventCreateWithFlags(&p->conf_h_ev, cudaEventDisableTiming), "conf_h_ev", err))
         return nullptr;
-    (void) cudaMemset(p->d_mhc_cnt, 0, (size_t) kDsparkBlock * sizeof(unsigned));   // mhc_pre_norm's counters, left zeroed
+    (void) cudaMemsetAsync(p->d_mhc_cnt, 0, (size_t) kDsparkBlock * sizeof(unsigned), p->stream);   // mhc_pre_norm's counters, left zeroed
     p->h_nact.resize((size_t) maxR * p->nat_fmt.act_bytes);
 
     return std::unique_ptr<ErnieDsparkDrafter>(new ErnieDsparkDrafter(std::move(p)));

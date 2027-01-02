@@ -65,6 +65,10 @@ bool GlmCaches::alloc(const CacheDims& d, uint64_t context, int n_seq, std::stri
                 err = "glm5next: the empty drafter latent could not be initialized";
                 goto fail;
             }
+    if (cudaStreamSynchronize(nullptr) != cudaSuccess) {
+        err = "glm5next: cache zero initialization sync failed";
+        goto fail;
+    }
     return true;
 
 fail:

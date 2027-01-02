@@ -42,7 +42,7 @@ GlmSession::GlmSession(GlmModel& model, const CacheDims& dims, uint64_t context,
     // The CUDA result is named rather than interpreted: the session builds right after the tiers have committed
     // their host pins, so a failure deferred from that phase surfaces at the next checked call (#2733, #2350) and
     // reads as a stream or memory problem only because the code is dropped.
-    const cudaError_t e_stream = cudaStreamCreate(&stream_);
+    const cudaError_t e_stream = cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking);
     if (e_stream != cudaSuccess) {
         int at = -1;
         if (cudaGetDevice(&at) != cudaSuccess) at = -1;   // the card the call ran on; unknown if that query failed
