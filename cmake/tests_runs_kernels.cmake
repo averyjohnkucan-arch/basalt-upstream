@@ -98,6 +98,14 @@ basalt_cpu_test(NAME zonoflash_cpu_test COMMAND zonoflash_test --cpu-only)
 set_tests_properties(zonoflash_cpu_test PROPERTIES TIMEOUT 120)
 basalt_gpu_test(NAME zonoflash_test COMMAND zonoflash_test)
 set_tests_properties(zonoflash_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+
+# register-shadow warp-32 tANS exponent entropy coding: CPU/GPU 100% bit-exactness and GB/s decode microbench
+add_executable(warp32_tans_test tests/kernels/warp32_tans_test.cu)
+target_link_libraries(warp32_tans_test PRIVATE kernels ${_gpu_runtime_target})
+basalt_cpu_test(NAME warp32_tans_cpu_test COMMAND warp32_tans_test --cpu-only)
+set_tests_properties(warp32_tans_cpu_test PROPERTIES TIMEOUT 120)
+basalt_gpu_test(NAME warp32_tans_test COMMAND warp32_tans_test)
+set_tests_properties(warp32_tans_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 add_executable(gqa_attn_parity
     tests/kernels/gqa_attn_parity.cpp
     tests/kernels/gqa_attn_parity_window.cpp)
