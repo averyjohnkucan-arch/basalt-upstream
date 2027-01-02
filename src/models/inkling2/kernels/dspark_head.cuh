@@ -414,8 +414,8 @@ __device__ __forceinline__ int collect_tiles(px::Final& f, int n_tiles, const fl
 // resulting proposal q on Philox(seed, pos + 1 + step_i, kPhiloxDraft), exports (q_ids, q_p) for exact
 // Leviathan/Chen verification, and writes a calibrated acceptance proxy into *conf_out.
 static_assert(kDsQMax == px::kMaxCand, "kDsQMax must match px::kMaxCand");
-__device__ __forceinline__ void pick_or_draw_block(px::Final& f, int n, int n_tiles, const float2* __restrict__ part,
-                                                   int step_i, const DsDrawMeta* __restrict__ dm,
+__device__ __forceinline__ void pick_or_draw_block(px::Final& f, int n, int n_tiles, const float2* part,
+                                                   int step_i, const DsDrawMeta* dm,
                                                    int32_t* __restrict__ prev, float* __restrict__ conf_out,
                                                    int32_t* __restrict__ q_ids_row, float* __restrict__ q_p_row) {
     px::pick_block<false>(f, n, n_tiles, nullptr, part, prev, conf_out);
