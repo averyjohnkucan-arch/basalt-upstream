@@ -19,8 +19,8 @@ namespace {
 // ---- the mixes of the target's features -------------------------------------------------------------------------------
 
 // Row r's mix j.
-__device__ __forceinline__ void mix_stage(int r, int j, const float* __restrict__ tap, int64_t tap_stride, const DsMixArgs& a,
-                                          float* __restrict__ out, int64_t out_stride, const int32_t* __restrict__ pos,
+__device__ __forceinline__ void mix_stage(int r, int j, const float* tap, int64_t tap_stride, const DsMixArgs& a,
+                                          float* __restrict__ out, int64_t out_stride, const int32_t* pos,
                                           float* __restrict__ fr, int fr_cap, int32_t* __restrict__ pos3, float* red) {
     float al[kDsTargets];
 #pragma unroll
@@ -124,9 +124,9 @@ static_assert(sizeof(Q81) == 36, "ggml's block_q8_1");
 
 // Block b: recurrence indices 32 b .. 32 b + 31, each with its gate, candidate and latent rows.
 // When lat_q8 != nullptr, also quantizes this block's 32 latent values directly into Q81 block b (matching native_quantize_q8_1).
-__device__ __forceinline__ void markov_step_stage(int b, const float* __restrict__ ctx_h, const float* __restrict__ ctx_f,
+__device__ __forceinline__ void markov_step_stage(int b, const float* ctx_h, const float* ctx_f,
                                                   const float* __restrict__ bias, const uint16_t* __restrict__ w_sp,
-                                                  const uint16_t* __restrict__ w1_row, const float* __restrict__ state_in,
+                                                  const uint16_t* w1_row, const float* state_in,
                                                   float* __restrict__ state_out, float* __restrict__ latent, float* xs,
                                                   Q81* __restrict__ lat_q8, float* s_lat) {
     for (int i = threadIdx.x; i < 2 * kDsRank; i += kStepWarps * 32)
