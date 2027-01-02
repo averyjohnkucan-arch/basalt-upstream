@@ -1,6 +1,8 @@
 // src/core/expert_tier_fetch.cpp - victim selection, slot claims, grouped background copy issue,
 // and per-layer PCIe fetches.
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/core/diag.hpp"
+#include "basalt/kernels/cpu/photofinish_plan.hpp"
 
 #include "basalt/log.hpp"
 
@@ -12,6 +14,11 @@
 #include <vector>
 
 namespace basalt::core {
+
+bool ExpertTier::pf_bypass() const {
+    return s_.diag_tier_frozen || s_.reproducible || !basalt::core::diagnostics().photofinish ||
+           basalt::core::exp_flag("photofinish", 1.0) == 0.0;
+}
 
 int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint64_t need_bytes, uint64_t recent_span,
                                const int32_t* logical, const uint8_t* prompt_hits) const {
@@ -347,6 +354,8 @@ int ExpertTier::fetch_rows(int layer, Lookup& lk, const int* start, const std::v
 int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* start, const std::vector<int>* warm) {
     fetch_active_.store(false, std::memory_order_relaxed);   // an early return leaves no stale fetch for finish_cpu to observe
     fetch_scratch_used_ = false;
+    pf_layer_rows_ = 0;
+    pf_layer_experts_ = 0;
     if (s_.diag_tier_frozen) return 0;
     if (direct_vram_ssd_) return fetch_direct_ssd(layer, lk, use, start);
     const bool spilling = reads_.is_open();
@@ -390,6 +399,39 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
         left = core::policy::adaptive_bus_count(np, nf, share);
         // An all-bus layer gives finish_cpu no observation. Occasionally leave one miss on the CPU.
         if (nf == 0 && np >= 2 && left >= np && (bus_probe_tick_.fetch_add(1, std::memory_order_relaxed) & 31u) == 0) left = np - 1;
+    }
+    // Level 2+3: 3-way minimax PCIe/CPU water-filling + shared-TDP mode probe (bypassed under --reproducible / frozen).
+    const bool pf_on = !pf_bypass();
+    if (pf_on) {
+        const bool hybrid = pool_ && pool_->is_hybrid();
+        uint8_t allowed = kernels::cpu::kModeBitPOnly;
+        if (hybrid) allowed |= kernels::cpu::kModeBitPE;
+        if (np > 0) allowed |= kernels::cpu::kModeBitPPcie;
+        if (hybrid && np > 0) allowed |= kernels::cpu::kModeBitPEPcie;
+        const int qb = (size_t) layer < fmt_.size() ? kernels::cpu::quant_class_bucket(fmt_[(size_t) layer].gu_type) : 0;
+        const kernels::cpu::ExecMode mode = tdp_probe_.select_mode(win_tok, qb, allowed);
+        if (pool_ && !s_.shared_pool) {
+            pool_->set_photofinish_e_allowed(mode == kernels::cpu::ExecMode::PE ||
+                                             mode == kernels::cpu::ExecMode::PEPcie);
+        }
+        const bool allow_pcie = mode == kernels::cpu::ExecMode::PPcie || mode == kernels::cpu::ExecMode::PEPcie;
+        if (!allow_pcie) {
+            left = 0;
+        } else if (!warm && np > 0 && pf_ema_cpu_exp_us_ > 0.0) {
+            const double exp_bytes = (double) s_.layers[(size_t) layer].blob_bytes;
+            const double pcie_gbps = ((size_t) layer < rates_.size() && rates_[(size_t) layer].link0 > 0.0)
+                                         ? (rates_[(size_t) layer].link0 * 1e-9)
+                                         : 16.0;
+            left = kernels::cpu::plan_pcie_experts(np, exp_bytes, pcie_gbps, /*gpu_gemv_us=*/12.0,
+                                                   /*overlap_slack_us=*/0.0, pf_ema_cpu_exp_us_,
+                                                   /*cpu_doorbell_us=*/5.0);
+            if (nf == 0 && np >= 2 && left >= np && (bus_probe_tick_.fetch_add(1, std::memory_order_relaxed) & 31u) == 0)
+                left = np - 1;
+        }
+        pf_layer_t0_ = std::chrono::steady_clock::now();
+        pf_exec_mode_ = mode;
+        pf_allowed_mask_ = allowed;
+        pf_quant_bucket_ = qb;
     }
     // A second card fetches a link-weighted share of the bus's misses over its own link into a scratch slot and computes
     // them there (half on symmetric links; proportionally less/more on asymmetric PCIe topologies). Their main card slots
@@ -551,6 +593,10 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
         ++fetched_;
     }
     fetch_scratch_used_ = scratch_off > 0;
+    if (pf_on) {
+        pf_layer_experts_ = std::max(0, np + nf - (started + far_started));
+        pf_layer_rows_ = (np + nf) > 0 ? (np + nf) * (s_.n_ff + s_.n_embd) : 0;
+    }
     if (started) {
         // Without the event nothing marks the end of these copies: wait for them here (await_fetch() then errors).
         if (refused("event", cudaEventRecord(fetch_ev_, fetch_stream_))) (void) cudaStreamSynchronize(fetch_stream_);

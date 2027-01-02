@@ -72,6 +72,7 @@ bool Gemma4Model::open_tier(const model::LoadRequest& req, uint64_t need, uint64
     s.diag_tier_ram = req.diag_tier_ram;
     s.diag_tier_vram = req.diag_tier_vram;
     s.diag_tier_frozen = req.diag_tier_frozen;
+    s.reproducible = req.reproducible;
     s.vram_reserve_mib = req.diag_tier_frozen ? 0 : (int) ((pool_spare_ + kMiB - 1) / kMiB);
     s.expert_cache = req.expert_cache;
     s.resident_budget = req.resident_budget;

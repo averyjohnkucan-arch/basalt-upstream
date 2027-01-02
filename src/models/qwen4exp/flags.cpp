@@ -119,7 +119,12 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
             const size_t eq = kv.find('=');
             if (eq == std::string::npos || eq == 0) { basalt::log::error("basalt generate", "--exp needs NAME=VALUE"); { code = 2; return true; } }
             if (kv.substr(0, eq) == "dmtp_case") basalt::core::diagnostic_names().exp_case = kv.substr(eq + 1);   // a path, not a number
-            else basalt::core::diagnostic_names().exp[kv.substr(0, eq)] = std::atof(kv.c_str() + eq + 1);
+            else {
+                const std::string key = kv.substr(0, eq);
+                const double val = std::atof(kv.c_str() + eq + 1);
+                basalt::core::diagnostic_names().exp[key] = val;
+                if (key == "photofinish") diag.photofinish = (val != 0.0);
+            }
         }
         break;
     }

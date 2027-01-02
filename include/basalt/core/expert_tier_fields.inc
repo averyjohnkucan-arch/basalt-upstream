@@ -324,6 +324,15 @@ private:
     std::atomic<bool> fetch_active_{false}; ///< the last fetch started bus copies; finish_cpu observes their events once
     bool fetch_main_ = false;               ///< the last active fetch recorded fetch_ev_ on the main card
     core::PeerExperts* fetch_peer_ = nullptr; ///< the last active fetch started copies on this peer card (or null)
+    kernels::cpu::TdpProbe tdp_probe_{};    ///< Level 3 shared-TDP / thermal mode probe (bypassed under --reproducible / frozen)
+    std::chrono::steady_clock::time_point pf_layer_t0_{};
+    kernels::cpu::ExecMode pf_exec_mode_ = kernels::cpu::ExecMode::PEPcie;
+    uint8_t pf_allowed_mask_ = kernels::cpu::kModeMaskAll;
+    int pf_quant_bucket_ = 0;
+    int pf_layer_rows_ = 0;
+    int pf_layer_experts_ = 0;
+    double pf_ema_cpu_exp_us_ = 0.0;
+    bool pf_bypass() const;
     cudaStream_t copy_stream_ = nullptr;    ///< promotions, off the token path
     cudaStream_t out_stream_ = nullptr;     ///< the homes they replace, out to RAM beside them
     cudaStream_t fetch_stream_ = nullptr;   ///< copies a layer waits for (high priority)

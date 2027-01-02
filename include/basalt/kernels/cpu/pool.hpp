@@ -21,6 +21,7 @@
 
 #include "basalt/kernels/cpu/expert.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
+#include "basalt/kernels/cpu/photofinish_plan.hpp"
 #include "basalt/platform/clock.hpp"
 #include "basalt/platform/cpu.hpp"
 
@@ -130,6 +131,12 @@ public:
     int p_threads() const { return topo_.p_threads; }
     int e_cores() const { return topo_.e_cores; }
     PoolAffinity affinity() const { return affinity_; }
+    bool photofinish_enabled() const { return pf_enabled_; }
+    /// Enable/disable E-core participation dynamically (e.g. from Level 3 TDP probe).
+    void set_photofinish_e_allowed(bool allow) { pf_e_allowed_.store(allow, std::memory_order_relaxed); }
+    /// Explicitly configure P/E cost models for asymmetric photo-finish slicing (also used by CPU unit tests).
+    void configure_photofinish(const ClassCost& p_cost, const ClassCost& e_cost, int p_workers = -1);
+    void disable_photofinish();
 
     /// A native pack's layer (ggml-cpu arithmetic, `nact` activations): every expert split by rows across all threads.
     /// The batch paths take turns: the protocol holds ONE batch at a time, so a pool shared by two tiers
@@ -276,6 +283,12 @@ private:
     static int claim_from(std::atomic<uint64_t>& head, uint32_t epoch, uint32_t limit);
     /// The grouped native batch (mode 9): `id` >= 0 a worker, -1 the host thread.
     void drain_groups(int id, uint32_t epoch);
+    /// The asymmetric P/E photo-finish native batch (mode 11): `id` >= 0 a worker, -1 the host thread.
+    bool setup_photofinish_batch(const NativeFmt& f, int nb);
+    uint32_t launch_photofinish_batch(int nb, int& total_tasks);
+    void drain_photofinish(int id, uint32_t epoch);
+    void run_photofinish_task(bool is_e, int i, uint32_t epoch);
+    void help_photofinish_ready(int e, uint32_t epoch, const uint8_t* down, size_t down_bytes);
     /// Task i of group g's list: its gate/up parts of every expert, then its down parts.
     void run_group_task(int g, int i, uint32_t epoch);
     /// Before a down part of expert e: gate/up tasks of any group until e's intermediate is ready, then its `down_bytes`
@@ -416,6 +429,23 @@ private:
     std::vector<std::unique_ptr<Exl3PoolBuf>> exl3_buf_;   ///< lazy once-per-expert prepped Exl3Act cache (empty for non-EXL3/STQ)
     PoolAffinity affinity_ = PoolAffinity::All;
     CpuTopology topo_;
+    // Level 1 asymmetric P/E photo-finish slicing (mode 11; opt-out via --exp photofinish=0).
+    static constexpr int kMaxPfSlices = 256;
+    bool pf_enabled_ = false;
+    bool pf_override_ = false;
+    std::atomic<bool> pf_e_allowed_{true};
+    ClassCost pf_p_cost_{};
+    ClassCost pf_e_cost_{};
+    int pf_override_p_workers_ = -1;
+    int pf_batch_p_workers_ = 0;
+    bool pf_batch_wake_e_ = false;
+    std::atomic<int> pf_p_workers_{0};
+    std::atomic<bool> pf_wake_e_{false};
+    int pf_gu_p_ = 0, pf_gu_e_ = 0, pf_d_p_ = 0, pf_d_e_ = 0;
+    RowSlice pf_gu_p_slices_[kMaxPfSlices] = {};
+    RowSlice pf_gu_e_slices_[kMaxPfSlices] = {};
+    RowSlice pf_d_p_slices_[kMaxPfSlices] = {};
+    RowSlice pf_d_e_slices_[kMaxPfSlices] = {};
 };
 
 }  // namespace basalt::kernels::cpu

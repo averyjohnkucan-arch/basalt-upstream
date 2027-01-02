@@ -224,6 +224,7 @@ core::ExpertTierSpec ErnieModel::tier_spec(int card) const {
     s.diag_tier_ram = flags_.diag_tier_ram;
     s.diag_tier_vram = flags_.diag_tier_vram;
     s.diag_tier_frozen = flags_.diag_tier_frozen;
+    s.reproducible = flags_.reproducible;
     s.route_tail_skip = flags_.route.tail_skip;
     s.route_prior = flags_.route.prior;
     s.vram_reserve_mib = flags_.vram_reserve_mib;

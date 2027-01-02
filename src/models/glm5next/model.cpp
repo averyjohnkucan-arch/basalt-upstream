@@ -339,6 +339,7 @@ core::ExpertTierSpec GlmModel::tier_spec() const {
     s.diag_tier_ram = req_.diag_tier_ram;
     s.diag_tier_vram = req_.diag_tier_vram;
     s.diag_tier_frozen = req_.diag_tier_frozen;
+    s.reproducible = req_.reproducible;
     s.route_tail_skip = req_.route.tail_skip;
     s.route_prior = req_.route.prior;
     s.vram_reserve_mib = req_.vram_reserve_mib;

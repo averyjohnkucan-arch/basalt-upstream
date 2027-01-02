@@ -451,6 +451,9 @@ if(BUILD_TESTING)
   add_executable(pool_native_test tests/kernels/cpu/pool_native_test.cpp)
   target_link_libraries(pool_native_test PRIVATE kernels_cpu platform)
   basalt_cpu_test(NAME pool_native_test COMMAND pool_native_test)
+  add_executable(photofinish_plan_test tests/kernels/cpu/photofinish_plan_test.cpp)
+  target_link_libraries(photofinish_plan_test PRIVATE kernels_cpu platform)
+  basalt_cpu_test(NAME photofinish_plan_test COMMAND photofinish_plan_test)
   set_tests_properties(pool_stress pool_shared_test pool_native_test PROPERTIES SKIP_RETURN_CODE 77)
   # Inkling 2's GSQ-RCO and mixed i-quant/NVFP4 expert types (IQ gate/up over Q2_0 / IQ4_NL / NVFP4 down, softcapped
   # SwiGLU) on the pool against a double reference of the dequantized blob, and batch independence

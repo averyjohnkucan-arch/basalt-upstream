@@ -157,6 +157,20 @@ void ExpertTier::finish_cpu() {
         cpu_batch_active_ = false;
         pool_->finish_split_multi_native();
     }
+    if (!pf_bypass() && had_cpu && pf_layer_rows_ > 0) {
+        const double elapsed_us =
+            std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - pf_layer_t0_).count();
+        if (elapsed_us > 0.0) {
+            if (pf_layer_experts_ > 0) {
+                const double per_exp = elapsed_us / (double) pf_layer_experts_;
+                pf_ema_cpu_exp_us_ = pf_ema_cpu_exp_us_ > 0.0 ? (0.8 * pf_ema_cpu_exp_us_ + 0.2 * per_exp) : per_exp;
+            }
+            tdp_probe_.record(window_tokens_.load(std::memory_order_relaxed), pf_quant_bucket_, pf_exec_mode_,
+                              elapsed_us, pf_layer_rows_, pf_allowed_mask_);
+        }
+    }
+    pf_layer_rows_ = 0;
+    pf_layer_experts_ = 0;
     if (!fetch_active_.exchange(false, std::memory_order_acquire) || !had_cpu) return;
     const cudaError_t q = fetch_main_ ? cudaEventQuery(fetch_ev_) : cudaSuccess;   // never a sync: the bus may still be copying
     const bool peer_busy = fetch_peer_ && fetch_peer_->fetch_busy();

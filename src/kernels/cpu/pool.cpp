@@ -2,6 +2,7 @@
 #include "basalt/kernels/cpu/iq_planes.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/ggml/ggml.h"
+#include "basalt/core/diag.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/core/window_clock.hpp"
 #include "basalt/kernels/cpu/cpu_quota.hpp"
@@ -206,6 +207,7 @@ ExpertPool::ExpertPool(int n_workers, int low_workers, PoolAffinity affinity)
         basalt::log::info("basalt", "expert pool: comparing %d and %d workers over %d warm-up and %d measured "
                           "CPU decode batches", tune_low_, n_, kTuneRuns, kTuneRuns * kTuneBlocks);
     }
+    pf_enabled_ = basalt::core::diagnostics().photofinish;
 }
 
 ExpertPool::ExpertPool(int n_workers, PoolAffinity affinity) : ExpertPool(n_workers, 0, affinity) {}
@@ -495,6 +497,10 @@ void ExpertPool::drain(int id, uint32_t epoch) {
     const int mode = mode_.load(std::memory_order_acquire);
     if (mode == 9) {
         drain_groups(id, epoch);
+        return;
+    }
+    if (mode == 11) {
+        drain_photofinish(id, epoch);
         return;
     }
     for (;;) {
@@ -827,6 +833,13 @@ bool ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jo
         hold.release();   // finish gives the published batch's gate back
         return true;
     }
+    if (setup_photofinish_batch(f, n)) {
+        pend_epoch_ = launch_photofinish_batch(n, tasks);
+        pend_tasks_ = tasks;
+        pend_n_ = n;
+        hold.release();
+        return true;
+    }
     mode_.store(8, std::memory_order_relaxed);
     njobs_ = tasks;
     pend_epoch_ = begin_batch(tasks);
@@ -877,7 +890,16 @@ void ExpertPool::run_split_multi_native_locked(const NativeFmt& f, ExpertJobMult
         const int nb = (std::min)(kMaxSplitMulti, n - b0);
         const auto a = std::chrono::steady_clock::now();
         double gu_share = 0;
-        run_phase(8, split_multi_batch(f, jobs + b0, nb, gu_share));
+        const int tasks = split_multi_batch(f, jobs + b0, nb, gu_share);
+        if (setup_photofinish_batch(f, nb)) {
+            idle_stop();
+            int pf_tasks = 0;
+            const uint32_t ep = launch_photofinish_batch(nb, pf_tasks);
+            drain(-1, ep);
+            wait_done(pf_tasks);
+        } else {
+            run_phase(8, tasks);
+        }
         for (int e = 0; after != nullptr && e < nb; ++e)
             for (int t = 0; t < jobs[b0 + e].nt; ++t) (*after)(jobs[b0 + e], t, split_multi_[(size_t) e].ff[t]);
         // the three steps are not timed apart: the batch's time is shared out by the bytes of the two projections
